@@ -396,11 +396,16 @@ def run_track2_grid14(
     cal_sec = time.perf_counter() - t_cal
     print(f"  [{model_id} grid14] calibrated on {len(cal_idx)} unlabelled imgs in {cal_sec:.1f}s -> l*={l_star}, branch={branch}", flush=True)
 
-    # Pass 2: Extract {l_star, last_l} across all n_img images
+    # Pass 2: Extract {l_star, last_l} across all n_img images (minimal keys for last_l to keep RAM low)
     extract_layers = sorted({l_star, last_l})
     gh, gw = grids[l_star]
     t_ext = time.perf_counter()
-    buf = {l: {k: [] for k in ("q_g", "k_patch", "q_patches", "cls_attn_patch", "head_weights", "patch_norms")} for l in extract_layers}
+    keys_for_layer = {
+        l_star: ("q_g", "k_patch", "q_patches", "cls_attn_patch", "head_weights", "patch_norms"),
+    }
+    if last_l != l_star:
+        keys_for_layer[last_l] = ("k_patch", "cls_attn_patch")
+    buf = {l: {k: [] for k in keys_for_layer[l]} for l in extract_layers}
     for st in range(0, n_img, batch_size):
         en = min(n_img, st + batch_size)
         xb = torch.stack([tf(Image.open(items[i]["image_path"]).convert("RGB")) for i in range(st, en)], dim=0).to(device)
@@ -411,15 +416,21 @@ def run_track2_grid14(
                 buf[l][k].append(t_val.half() if k in ("k_patch", "q_patches") else t_val)
     extract_sec = time.perf_counter() - t_ext
 
-    qg_ls = torch.cat(buf[l_star]["q_g"], 0).float()
-    kp_ls = torch.cat(buf[l_star]["k_patch"], 0)      # fp16 on CPU
-    qp_ls = torch.cat(buf[l_star]["q_patches"], 0)
-    wh_ls = torch.cat(buf[l_star]["head_weights"], 0).float()
-    ca_ls = torch.cat(buf[l_star]["cls_attn_patch"], 0).float()
-    pn_ls = torch.cat(buf[l_star]["patch_norms"], 0).float()
-    ca_last = torch.cat(buf[last_l]["cls_attn_patch"], 0).float()
-    kp_last = kp_ls if last_l == l_star else torch.cat(buf[last_l]["k_patch"], 0)
+    # Pop each list as it is concatenated to avoid holding two copies in RAM simultaneously
+    qg_ls = torch.cat(buf[l_star].pop("q_g"), 0).float()
+    kp_ls = torch.cat(buf[l_star].pop("k_patch"), 0)      # fp16 on CPU
+    qp_ls = torch.cat(buf[l_star].pop("q_patches"), 0)
+    wh_ls = torch.cat(buf[l_star].pop("head_weights"), 0).float()
+    ca_ls = torch.cat(buf[l_star].pop("cls_attn_patch"), 0).float()
+    pn_ls = torch.cat(buf[l_star].pop("patch_norms"), 0).float()
+    if last_l == l_star:
+        ca_last = ca_ls
+        kp_last = kp_ls
+    else:
+        ca_last = torch.cat(buf[last_l].pop("cls_attn_patch"), 0).float()
+        kp_last = torch.cat(buf[last_l].pop("k_patch"), 0)
     del buf
+    gc.collect()
 
     # M2 key-effect maps beta_i(l*, h) in low-RAM GPU chunks
     qg_np = qg_ls.numpy()
