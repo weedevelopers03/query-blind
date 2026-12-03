@@ -127,8 +127,24 @@ def verify_checkpoint_correctness(
     if adapter.family == "open_clip_vit":
         z = adapter.residual_in(model, x, l_mid)
         blk = adapter._visual(model).transformer.resblocks[l_mid]
-        _, real_attn = blk.attn(blk.ln_1(z), blk.ln_1(z), blk.ln_1(z), need_weights=True, average_attn_weights=False)
-        real_upd = blk.ls_1(blk.attention(q_x=blk.ln_1(z)))[:, 0]
+        zn = blk.ln_1(z)
+        if isinstance(blk.attn, torch.nn.MultiheadAttention):
+            _, real_attn = blk.attn(zn, zn, zn, need_weights=True, average_attn_weights=False)
+        else:
+            # open_clip 3.x custom Attention module: use PyTorch functional eager MHA directly
+            a = blk.attn
+            zn_lnd = zn.transpose(0, 1)
+            _, real_attn = torch.nn.functional.multi_head_attention_forward(
+                zn_lnd, zn_lnd, zn_lnd,
+                embed_dim_to_check=zn.shape[-1],
+                num_heads=a.num_heads,
+                in_proj_weight=a.in_proj_weight,
+                in_proj_bias=a.in_proj_bias,
+                bias_k=None, bias_v=None, add_zero_attn=False, dropout_p=0.0,
+                out_proj_weight=a.out_proj.weight, out_proj_bias=a.out_proj.bias,
+                training=False, need_weights=True, average_attn_weights=False,
+            )
+        real_upd = blk.ls_1(blk.attention(q_x=zn))[:, 0]
     elif adapter.family == "timm_vit":
         blk = model.blocks[l_mid]
         captured: dict[str, torch.Tensor] = {}
