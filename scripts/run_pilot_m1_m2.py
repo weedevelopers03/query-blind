@@ -127,11 +127,73 @@ EXPANSION4_SPECS = {
 }
 
 ZOO12_SPECS = {**PILOT8_SPECS, **EXPANSION4_SPECS}
-CLASSIFIER_MODEL_IDS = frozenset({"deit3_small_patch16_224", "deit3_small_patch16_224_in21k"})
+
+# Post-thesis Upgrade #2: +12 open-access [CLS] models -> balanced Zoo-24 (11 SSL vs 12 Label/Text + 1 MAE)
+EXPANSION12_SPECS = {
+    # +4 SSL (scales DINO to B/16, MoCo v3 to S/16, DINOv2 to L/14 +/- registers -> 3rd H4 pair)
+    "dino_vitb16": dict(
+        family="timm_vit", arch="vit_base_patch16_224.dino", patch_size=16, loader="timm",
+    ),
+    "mocov3_vits16": dict(
+        family="timm_vit",
+        arch="vit_small_patch16_224",
+        patch_size=16,
+        loader="mocov3_url",
+        url="https://dl.fbaipublicfiles.com/moco-v3/vit-s-300ep/vit-s-300ep.pth.tar",
+        filename="mocov3_vits16_300ep.pth.tar",
+        # Official Meta MoCo v3 ViT-S/16 uses 12 heads (head_dim=32), NOT timm's default 6 heads!
+        model_kwargs={"num_heads": 12},
+        norm_override=(IMAGENET_MEAN, IMAGENET_STD),
+    ),
+    "dinov2_vitl14": dict(
+        family="timm_vit", arch="vit_large_patch14_dinov2.lvd142m", patch_size=14, loader="timm",
+    ),
+    "dinov2_vitl14_reg": dict(
+        family="timm_vit", arch="vit_large_patch14_reg4_dinov2.lvd142m", patch_size=14, loader="timm",
+    ),
+    # +5 Label-Supervised (breaks single-recipe DeiT-III caveat via Google AugReg S/B/L + DeiT-III B 1K/21K)
+    "augreg_vits16_in21k": dict(
+        family="timm_vit", arch="vit_small_patch16_224.augreg_in21k", patch_size=16, loader="timm",
+    ),
+    "augreg_vitb16_in21k": dict(
+        family="timm_vit", arch="vit_base_patch16_224.augreg_in21k", patch_size=16, loader="timm",
+    ),
+    "augreg_vitl16_in21k": dict(
+        family="timm_vit", arch="vit_large_patch16_224.augreg_in21k", patch_size=16, loader="timm",
+    ),
+    "deit3_base_patch16_224": dict(
+        family="timm_vit", arch="deit3_base_patch16_224.fb_in1k", patch_size=16, loader="timm",
+    ),
+    "deit3_base_patch16_224_in21k": dict(
+        family="timm_vit", arch="deit3_base_patch16_224.fb_in22k_ft_in1k", patch_size=16, loader="timm",
+    ),
+    # +3 Image-Text Contrastive (OpenAI CLIP B/16 + OpenCLIP L/14 + MetaCLIP L/14)
+    "openai_clip_vitb16": dict(
+        family="timm_vit", arch="vit_base_patch16_clip_224.openai", patch_size=16, loader="timm",
+    ),
+    "openclip_vitl14": dict(
+        family="timm_vit", arch="vit_large_patch14_clip_224.laion2b", patch_size=14, loader="timm",
+    ),
+    "metaclip_vitl14": dict(
+        family="timm_vit", arch="vit_large_patch14_clip_224.metaclip_2pt5b", patch_size=14, loader="timm",
+    ),
+}
+
+ZOO24_SPECS = {**ZOO12_SPECS, **EXPANSION12_SPECS}
+
+CLASSIFIER_MODEL_IDS = frozenset({
+    "deit3_small_patch16_224",
+    "deit3_small_patch16_224_in21k",
+    "deit3_base_patch16_224",
+    "deit3_base_patch16_224_in21k",
+    "augreg_vits16_in21k",
+    "augreg_vitb16_in21k",
+    "augreg_vitl16_in21k",
+})
 
 
 def resolve_model_ids(models_arg: str) -> list[str]:
-    """Resolve --models selector ('all' -> Pilot-8, 'expansion4' -> 4 unseen, 'zoo12' -> all 12, or comma list)."""
+    """Resolve --models selector ('all'->Pilot-8, 'expansion4', 'zoo12', 'expansion12', 'zoo24', or comma list)."""
     key = models_arg.strip()
     if key == "all":
         return list(PILOT8_SPECS.keys())
@@ -139,10 +201,14 @@ def resolve_model_ids(models_arg: str) -> list[str]:
         return list(EXPANSION4_SPECS.keys())
     if key == "zoo12":
         return list(ZOO12_SPECS.keys())
+    if key == "expansion12":
+        return list(EXPANSION12_SPECS.keys())
+    if key == "zoo24":
+        return list(ZOO24_SPECS.keys())
     mids = [m.strip() for m in key.split(",") if m.strip()]
-    unknown = [m for m in mids if m not in ZOO12_SPECS]
+    unknown = [m for m in mids if m not in ZOO24_SPECS]
     if unknown:
-        raise ValueError(f"Unknown model_id(s): {unknown}. Available: {list(ZOO12_SPECS.keys())}")
+        raise ValueError(f"Unknown model_id(s): {unknown}. Available: {list(ZOO24_SPECS.keys())}")
     return mids
 
 
@@ -200,7 +266,7 @@ def load_pilot_model(
     """Load one pilot-8 model + adapter + exact per-model normalization (mean, std) + target_size."""
     import timm
 
-    spec = ZOO12_SPECS[model_id]
+    spec = ZOO24_SPECS[model_id]
     target_size = target_size_for_patch_size(spec["patch_size"])
     loader = spec["loader"]
 
@@ -216,6 +282,7 @@ def load_pilot_model(
         return adapter, model.to(device), mean, std, target_size
 
     extra_kw = {} if keep_head else {"num_classes": 0}
+    extra_kw.update(spec.get("model_kwargs", {}))
     if spec["patch_size"] == 14:
         extra_kw.update(img_size=target_size, dynamic_img_size=True)
 

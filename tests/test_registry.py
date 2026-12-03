@@ -79,6 +79,33 @@ def test_zoo12_registry_complete():
     assert not bad, bad
 
 
+EXPANSION12 = {
+    "DINO ViT-B/16": ["dino_vitb16"],
+    "MoCo v3 ViT-S/16": ["mocov3_vits16"],
+    "DINOv2 ViT-L/14": ["dinov2_vitl14"],
+    "DINOv2 ViT-L/14 + registers": ["dinov2_vitl14_reg"],
+    "AugReg ViT-S/16 (IN21k)": ["augreg_vits16_in21k"],
+    "AugReg ViT-B/16 (IN21k)": ["augreg_vitb16_in21k"],
+    "AugReg ViT-L/16 (IN21k)": ["augreg_vitl16_in21k"],
+    "DeiT-III ViT-B/16 (IN1k)": ["deit3_base_patch16_224"],
+    "DeiT-III ViT-B/16 (IN21k)": ["deit3_base_patch16_224_in21k"],
+    "OpenAI CLIP ViT-B/16": ["openai_clip_vitb16"],
+    "OpenCLIP ViT-L/14": ["openclip_vitl14"],
+    "MetaCLIP ViT-L/14": ["metaclip_vitl14"],
+}
+
+
+def test_zoo24_registry_complete():
+    reg = load()
+    bad = {}
+    for name, ids in {**PILOT8, **EXPANSION4, **EXPANSION12}.items():
+        hit = next((i for i in ids if i in reg), None)
+        p = ["no row with id " + " / ".join(ids)] if hit is None else problems(reg[hit])
+        if p:
+            bad[name] = p
+    assert not bad, bad
+
+
 def report(path=REGISTRY):
     reg, st = status(path)
     print(f"registry: {path}  ({len(reg)} rows)\n")
