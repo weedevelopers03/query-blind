@@ -79,25 +79,35 @@ def test_zoo24_core_end_to_end_smoke_imagenet_12blk_and_24blk(tmp_path: Path):
         "--models", "augreg_vits16_in21k,dino_vits16",
         "--batch_size", "3",
         "--layer_chunk", "2",  # exercises multi-chunk layer streaming!
+        "--n_seeds", "2",
         "--out_dir", str(out_dir),
         "--smoke_random",
     ])
 
     assert payload["n_images"] == 6
+    assert payload["n_surrogate_seeds"] == 2
     assert set(payload["models"].keys()) == {"augreg_vits16_in21k", "dino_vits16"}
     for mid in ("augreg_vits16_in21k", "dino_vits16"):
         mres = payload["models"][mid]
         assert len(mres["layers"]) == 4
+        # Verify Guide §1.3 automatic correctness gate passed and logged
+        ct = mres["correctness_tests"]
+        assert ct["attn_recon_pass"] and ct["attn_recon_max_err"] < 1e-4
+        assert ct["branch_recon_pass"] and ct["branch_recon_max_err"] < 1e-4
+        assert ct["bright_square_pass"]
         ms = mres["model_summary"]
         assert 0.0 <= ms["clean_box_auc_at_l_star"] <= 1.0
         assert 0.0 <= ms["out_attn_mass_at_l_star"] <= 1.0
-        assert 0.0 <= ms["out_share_kobayashi_max_last_third"] <= 1.0
+        assert 0.0 <= ms["share_out_max_last_third"] <= 1.0
+        assert ms["residual_ratio_at_l_star"] > 0.0
+        assert np.isfinite(ms["bss_norm_at_l_star"])
         for meth in z24.CORE_METHODS:
             assert meth in mres["ralr_methods"]
 
     stats = payload["cross_model_stats"]
-    assert stats["n_ssl"] == 1 and stats["n_label_text"] == 1
-    assert "h1_clean_box_auc_ssl_vs_labeltext" in stats
+    assert "h1_all_sets_non_mae" in stats
+    assert stats["h1_all_sets_non_mae"]["n_ssl"] == 1
+    assert stats["h1_all_sets_non_mae"]["n_label_text"] == 1
     assert (out_dir / "zoo24_core_report.json").is_file()
     assert (out_dir / "summary_by_model_layer.csv").is_file()
 
