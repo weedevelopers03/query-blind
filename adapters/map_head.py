@@ -68,6 +68,7 @@ class MapHeadAdapter:
         k, v = kv.unbind(0)
         return ap.k_norm(k), v
 
+    @torch.no_grad()
     def get_global_query(self, model, x, l):
         """The fixed probe query, (B, H, d_h), broadcast to x's batch size. Independent of x and
         l by construction (see module docstring) - both are accepted only for interface parity."""

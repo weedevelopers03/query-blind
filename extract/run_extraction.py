@@ -10,13 +10,14 @@ from torchvision import transforms
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from adapters.timm_vit import TimmViTAdapter
+from eval.preprocess import get_model_norm_stats
 from extract.cache import extract_shard
 from extract.verify_cache import verify_cache
 
-def load_voc_images(image_dir, limit=None, patch_size=16, split=None, return_paths=False):
+def load_voc_images(image_dir, limit=None, patch_size=16, split=None, return_paths=False, mean=(0.485, 0.456, 0.406), std=(0.229, 0.224, 0.225)):
     transform = transforms.Compose([
         transforms.ToTensor(),
-        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+        transforms.Normalize(mean=list(mean), std=list(std)),
     ])
     
     img_paths = sorted(list(Path(image_dir).glob("*.jpg")) + list(Path(image_dir).glob("*.png")))
@@ -49,13 +50,6 @@ def load_voc_images(image_dir, limit=None, patch_size=16, split=None, return_pat
     return (tensors, img_paths) if return_paths else tensors
 
 def load_model_and_adapter(model_id):
-    try:
-        from tests.conftest import CHECKPOINTS
-        if model_id in CHECKPOINTS:
-            return CHECKPOINTS[model_id]()
-    except Exception:
-        pass
-
     timm_map = {
         "dino_vits16": "vit_small_patch16_224.dino",
         "dinov2_vits14": "vit_small_patch14_dinov2.lvd142m",
@@ -72,13 +66,19 @@ def run_extraction(model_id, image_dir, dataset_name="VOC07", split="val", out_r
     adapter, model = load_model_and_adapter(model_id)
     
     print(f"Loading dataset images from '{image_dir}'...")
-    patch_size = model.patch_embed.patch_size
+    if hasattr(model, "patch_embed") and hasattr(model.patch_embed, "patch_size"):
+        patch_size = model.patch_embed.patch_size
+    elif hasattr(model, "conv1") and hasattr(model.conv1, "kernel_size"):
+        patch_size = model.conv1.kernel_size
+    else:
+        patch_size = getattr(getattr(model, "config", None), "patch_size", 16)
     if isinstance(patch_size, tuple):
         if patch_size[0] != patch_size[1]:
             raise ValueError(f"Non-square patch size is unsupported: {patch_size}")
         patch_size = patch_size[0]
+    mean, std = get_model_norm_stats(model, "timm_vit")
     images, image_paths = load_voc_images(
-        image_dir, limit=limit, patch_size=patch_size, split=split, return_paths=True
+        image_dir, limit=limit, patch_size=patch_size, split=split, return_paths=True, mean=mean, std=std
     )
     print(f"Loaded {len(images)} images; first padded image shape: {tuple(images[0].shape)}")
     

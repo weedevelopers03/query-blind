@@ -188,6 +188,15 @@ def tokencut_box_from_keys(
         bipartition = ~bipartition
 
     bipartition_2d = bipartition.reshape(gh, gw)
+    # Official TokenCut border-corner check: if >=3 of 4 corners are marked foreground, flip sign
+    corners = int(bipartition_2d[0, 0]) + int(bipartition_2d[0, -1]) + int(bipartition_2d[-1, 0]) + int(bipartition_2d[-1, -1])
+    if corners >= 3:
+        y = -y
+        bipartition_2d = ~bipartition_2d
+        # Re-anchor seed inside the foreground partition
+        fg_flat = np.flatnonzero(bipartition_2d.ravel())
+        if fg_flat.size > 0:
+            seed_idx = int(fg_flat[int(np.argmax(y[fg_flat]))])
     box = detect_box_from_bipartition(bipartition_2d, seed_idx, patch_size, orig_hw)
     return {
         "box_xyxy": box,

@@ -60,7 +60,7 @@ from measures._common import box_auc_torch
 from ralr import discovery as D
 from ralr import readout as R
 from scripts.run_pilot_m1_m2 import (
-    ZOO12_SPECS,
+    ZOO24_SPECS,
     _download_if_missing,
     _git_sha,
     bootstrap_ci,
@@ -116,7 +116,7 @@ def load_native_res_model(
     """
     import timm
 
-    spec = ZOO12_SPECS[model_id]
+    spec = ZOO24_SPECS[model_id]
     patch_size = int(spec["patch_size"])
     loader = spec["loader"]
 
@@ -133,6 +133,7 @@ def load_native_res_model(
         return adapter, model.to(device), mean, std, patch_size, interp_meta
 
     extra_kw = {"num_classes": 0, "dynamic_img_size": True}
+    extra_kw.update(spec.get("model_kwargs", {}))
     if loader == "timm":
         model = timm.create_model(spec["arch"], pretrained=not smoke_random, **extra_kw)
     elif loader in ("ibot_url", "mocov3_url"):
@@ -338,7 +339,7 @@ def run_track2_grid14(
     adapter, model, mean, std, target_size = load_pilot_model(
         model_id, device, weights_cache_dir, smoke_random=smoke_random,
     )
-    patch_size = int(ZOO12_SPECS[model_id]["patch_size"])
+    patch_size = int(ZOO24_SPECS[model_id]["patch_size"])
     tf = build_image_transform(target_size, mean, std)
     n_img = len(items)
 
@@ -509,7 +510,7 @@ def run_track2_grid14(
         pn_b = pn_ls[st:en]
         med = pn_b.median(dim=1, keepdim=True).values
         mad = (pn_b - med).abs().median(dim=1, keepdim=True).values
-        out_b = (pn_b > (med + 5.0 * mad)).to(device)
+        out_b = ((mad > 0) & (pn_b > (med + 5.0 * mad))).to(device)
         m_noout = m_ls.masked_fill(out_b, 0.0)
 
         m_lost = _lost_continuous_batch(kp_ls[st:en].to(device).float())

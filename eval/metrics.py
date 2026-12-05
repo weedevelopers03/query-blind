@@ -272,15 +272,17 @@ def maxboxacc_v2(
 
     by_delta = {}
     best_accs = []
+    valid_gt = np.isfinite(iou_grid)
     for d in deltas:
-        accs = np.nanmean(iou_grid >= float(d), axis=1)
-        best_idx = int(np.argmax(accs))
+        hits_grid = np.where(valid_gt, (iou_grid >= float(d)).astype(np.float64), np.nan)
+        accs = np.nanmean(hits_grid, axis=1)
+        best_idx = int(np.nanargmax(accs)) if np.any(np.isfinite(accs)) else 0
         best_acc = float(accs[best_idx])
         best_accs.append(best_acc)
         by_delta[f"{d:.1f}"] = {
             "acc": best_acc,
             "best_tau": float(thresholds[best_idx]),
-            "hits": (iou_grid[best_idx] >= float(d)).astype(np.float64),
+            "hits": hits_grid[best_idx],
         }
 
     return {

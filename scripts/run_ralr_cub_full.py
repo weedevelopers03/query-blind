@@ -234,7 +234,7 @@ def run_one_model_cub_full(
         pn_b = pn_ls[st:en]
         med = pn_b.median(dim=1, keepdim=True).values
         mad = (pn_b - med).abs().median(dim=1, keepdim=True).values
-        out_b = (pn_b > (med + 5.0 * mad)).to(device)
+        out_b = ((mad > 0) & (pn_b > (med + 5.0 * mad))).to(device)
         m_noout = m_ls.masked_fill(out_b, 0.0)
         m_lost = _lost_continuous_batch(kp_ls[st:en].to(device).float())
         if branch == "HIGH":
@@ -364,7 +364,9 @@ def run_one_model_cub_full(
     }
 
     (out_dir / "models").mkdir(parents=True, exist_ok=True)
-    (out_dir / "models" / f"{model_id}.json").write_text(json.dumps(res, indent=2))
+    tmp_p = out_dir / "models" / f"{model_id}.json.tmp"
+    tmp_p.write_text(json.dumps(res, indent=2), encoding="utf-8")
+    tmp_p.replace(out_dir / "models" / f"{model_id}.json")
     print(
         f"[{model_id}] DONE in {res['total_sec']:.1f}s | "
         f"boxAUC: {res['methods']['cls_l_star']['box_auc']['mean']:.3f}->{res['methods']['ralr_adaptive']['box_auc']['mean']:.3f} | "

@@ -111,7 +111,7 @@ def main() -> None:
         ax.text(max_s_ssl + 0.004, 5.58, f"max S-SSL ({max_s_ssl:+.3f})", fontsize=7.0, color="#1B5E8A", va="bottom")
         ax.text(max_b_ssl + 0.004, 11.28, f"max B-SSL ({max_b_ssl:+.3f})", fontsize=7.0, color="#1B5E8A", va="bottom")
 
-        ax.set_xlabel("Balanced 2×2 Background Main Effect (Water − Land $\\Delta\\mathrm{BSS}_{\\mathrm{norm}}$, 95% CI)")
+        ax.set_xlabel("Balanced 2×2 Background Main Effect (Water − Land $\\Delta\\mathrm{BSS}_{\\mathrm{norm}}$, image-level 95% CI)")
         ax.set_title(title_suffix, pad=8)
 
     axes[0].set_xlim(-0.105, 0.295)
@@ -148,8 +148,8 @@ def main() -> None:
     fig.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.5, -0.06), ncol=4, fontsize=7.8)
 
     fig.suptitle(
-        "Waterbirds Balanced 2×2 Background Effect (M3 Leg; N = 5,794; H2b Conjunction Not Supported, p = 0.788)",
-        fontsize=10.8, fontweight="bold", y=1.03,
+        "Waterbirds Balanced 2×2 Background Effect (M3 Leg; N = 5,794; H2b Conjunction Not Supported, p = 0.788; * = New-4)",
+        fontsize=10.6, fontweight="bold", y=1.03,
     )
     save_figure(fig, args.out_dir, "fig3_waterbirds_m3_l8_l11")
 

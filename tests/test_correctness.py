@@ -38,7 +38,20 @@ def test_attention_reconstruction(name):
     if name == "open_clip_vitb32":
         z = adapter.residual_in(model, x, l)
         blk = model.transformer.resblocks[l]
-        _, real = blk.attn(blk.ln_1(z), blk.ln_1(z), blk.ln_1(z), need_weights=True, average_attn_weights=False)
+        z_ln = blk.ln_1(z)
+        if isinstance(blk.attn, torch.nn.MultiheadAttention):
+            _, real = blk.attn(z_ln, z_ln, z_ln, need_weights=True, average_attn_weights=False)
+        else:
+            # open_clip >= 3.x custom Attention module
+            q_in = z_ln.transpose(0, 1) if getattr(blk.attn, "batch_first", False) else z_ln
+            _, real = torch.nn.functional.multi_head_attention_forward(
+                q_in, q_in, q_in,
+                blk.attn.embed_dim, blk.attn.num_heads,
+                blk.attn.in_proj_weight, blk.attn.in_proj_bias,
+                None, None, False, 0.0,
+                blk.attn.out_proj.weight, blk.attn.out_proj.bias,
+                training=False, need_weights=True, average_attn_weights=False,
+            )
     else:  # timm families: capture attn_drop's input == the model's real post-softmax probs
         blk = model.blocks[l]
         captured = {}

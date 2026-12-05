@@ -28,6 +28,7 @@ MAP-head adapter's own flagged extension:
     extension - this reuses it, doesn't add a new one).
 """
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -116,9 +117,13 @@ def extract_shard(adapter, model, images: torch.Tensor, model_id: str, dataset: 
             q, k, v, a = _extract_layer(adapter, model, x, l)
             cls, pooled = _cls_and_pooled(adapter, model, x, l, d_model)
             norms = _residual_out(adapter, model, x, l).norm(dim=-1)  # (T,) all tokens, see docstring
-            q_l.append(q.half().numpy()); k_l.append(k.half().numpy()); v_l.append(v.half().numpy())
-            a_l.append(a.half().numpy()); n_l.append(norms.half().numpy())
-            c_l.append(cls.half().numpy()); p_l.append(pooled.half().numpy())
+            q_l.append(q.detach().cpu().half().numpy())
+            k_l.append(k.detach().cpu().half().numpy())
+            v_l.append(v.detach().cpu().half().numpy())
+            a_l.append(a.detach().cpu().half().numpy())
+            n_l.append(norms.detach().cpu().half().numpy())
+            c_l.append(cls.detach().cpu().half().numpy())
+            p_l.append(pooled.detach().cpu().half().numpy())
         Q.append(np.stack(q_l)); K.append(np.stack(k_l)); V.append(np.stack(v_l))
         ATTN.append(np.stack(a_l)); NORMS.append(np.stack(n_l))
         CLS.append(np.stack(c_l)); POOLED.append(np.stack(p_l))
@@ -130,28 +135,43 @@ def extract_shard(adapter, model, images: torch.Tensor, model_id: str, dataset: 
         widths = [(0, 0)] * a.ndim
         widths[axis] = (0, max_t - a.shape[axis])
         return np.pad(a, widths, mode="constant", constant_values=fill)
-    np.save(shard_dir / "q.npy", np.stack(Q))
-    np.save(shard_dir / "k.npy", np.stack([np.stack([pad_tokens(z, 1) for z in image]) for image in K]))
-    np.save(shard_dir / "v.npy", np.stack([np.stack([pad_tokens(z, 1) for z in image]) for image in V]))
-    np.save(shard_dir / "attn.npy", np.stack([np.stack([pad_tokens(z, 1) for z in image]) for image in ATTN]))
-    np.save(shard_dir / "norms.npy", np.stack([np.stack([pad_tokens(z, 0) for z in image]) for image in NORMS]))
-    np.save(shard_dir / "cls.npy", np.stack(CLS))
-    np.save(shard_dir / "pooled.npy", np.stack(POOLED))
+    def _atomic_npy(path: Path, arr: np.ndarray) -> None:
+        tmp = path.with_name(path.name + ".tmp.npy")
+        np.save(tmp, arr)
+        os.replace(tmp, path)
+
+    _atomic_npy(shard_dir / "q.npy", np.stack(Q))
+    _atomic_npy(shard_dir / "k.npy", np.stack([np.stack([pad_tokens(z, 1) for z in image]) for image in K]))
+    _atomic_npy(shard_dir / "v.npy", np.stack([np.stack([pad_tokens(z, 1) for z in image]) for image in V]))
+    _atomic_npy(shard_dir / "attn.npy", np.stack([np.stack([pad_tokens(z, 1) for z in image]) for image in ATTN]))
+    _atomic_npy(shard_dir / "norms.npy", np.stack([np.stack([pad_tokens(z, 0) for z in image]) for image in NORMS]))
+    _atomic_npy(shard_dir / "cls.npy", np.stack(CLS))
+    _atomic_npy(shard_dir / "pooled.npy", np.stack(POOLED))
     try:
         from adapters.pos_embed_interp import interpolation_path
         pe_interp = interpolation_path(model)
     except Exception:
         pe_interp = {"path": "not_applicable"}
+    layout0 = layouts[0]
     meta = dict(
         model_id=model_id, dataset=dataset, split=split,
         n_images=I, n_blocks=n_blocks, layers=layers,
         image_ids=list(image_ids) if image_ids is not None else None,
+        layout={
+            "cls_idx": layout0.get("cls_idx"),
+            "register_idx": list(layout0.get("register_idx", [])),
+            "dist_idx": list(layout0.get("dist_idx", [])),
+            "patch_idx_start": int(layout0["patch_idx"][0]) if layout0.get("patch_idx") else None,
+            "n_patches_first": len(layout0.get("patch_idx", [])),
+        },
         grid=list(layouts[0]["grid"]) if len(set(tuple(v["grid"]) for v in layouts)) == 1 else None,
         grids=[list(v["grid"]) for v in layouts], resolutions=resolutions, token_counts=token_counts,
         pos_embed_interpolation=pe_interp,
         code_git_sha=_git_sha(), written_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     )
-    (shard_dir / "meta.json").write_text(json.dumps(meta, indent=2))
+    tmp_meta = shard_dir / "meta.json.tmp"
+    tmp_meta.write_text(json.dumps(meta, indent=2))
+    os.replace(tmp_meta, shard_dir / "meta.json")
     return shard_dir
 
 

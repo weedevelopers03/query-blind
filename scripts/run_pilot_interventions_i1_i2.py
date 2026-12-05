@@ -644,9 +644,11 @@ def run_one_model_i1_i2(
                 if run_random_ctrl:
                     d_auc_r_list, cos_r_list, d_knn_r_list, kl_r_list = [], [], [], []
                     pm_cos_r_list, pm_dknn_r_list = [], []
+                    _GRP_SEED_OFFSET = {"FG": 11, "BG": 23, "OUT": 37, "REG": 53}
                     for sd in seeds:
+                        grp_off = _GRP_SEED_OFFSET.get(grp, sum(ord(ch) for ch in grp) % 97)
                         rmask = I12.make_matched_random_patch_mask(
-                            gmask, layout, seed=500 * sd + 31 * i2_layer + (hash(grp) % 97),
+                            gmask, layout, seed=500 * sd + 31 * i2_layer + grp_off,
                         )
                         res_r = _run_cached_tail_batched(
                             adapter, model, z_start_all, layout, start_block, device, batch_size,

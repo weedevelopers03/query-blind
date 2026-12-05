@@ -7,12 +7,10 @@
 # epoch-equivalents = (total training samples seen) / (pretrain_images_m * 1e6), e.g.,
 # DINOv2 9.01 = 1.28B samples / 142M LVD-142M; OpenCLIP 14.66 = 34B / 2.32B; MetaCLIP 5.12 = 12.8B / 2.5B.
 #
-# Status: Sets A-F and the medical extension are researched below, each against its official
-# repo/model card via live search, not from memory. Two groups are NOT yet in this file at all:
-# positive controls (LaSt-ViT - a CVPR 2026 paper, plus test-time-register variants of OpenCLIP
-# and DINOv2) and BiomedCLIP's official card (only found an unofficial fine-tune so far, not the
-# real microsoft/BiomedCLIP-PubMedBERT_256-vit_base_patch16_224 release) - both need a dedicated
-# follow-up pass rather than being guessed at here.
+# Status: All 12 thesis Zoo-12 checkpoints and all 24 Zoo-24 scaling checkpoints have verified
+# covariates, licenses, and model-card provenance (checked by tests/test_registry.py and
+# configs/licenses.md). Additional future-work candidates (DINOv3, medical ViTs, LaSt-ViT)
+# remain cataloged below for post-thesis extensions.
 
 # ---------------------------------------------------------------------------------------- Set A
 # ImageNet-1K, architecture (ViT-S/16, ViT-B/16) and data held fixed. Isolates: objective.
@@ -355,7 +353,7 @@
   params_m: 22.1  # 21.7M backbone + 0.4M 1000-way head (verified via timm)
   depth: 12   # verified via timm deit3_small_patch16_224.fb_in22k_ft_in1k (12 blocks, 0 registers)
   pretrain_data: IN21k (fine-tuned on IN1k)
-  pretrain_images_m: 14
+  pretrain_images_m: 14.2
   epochs: 240  # facebookresearch/deit README_revenge.md official IN-21k pretrain command for deit_small_patch16_LS uses --epochs 240 (followed by IN-1k fine-tuning)
   registers: 0
   native_res: 224

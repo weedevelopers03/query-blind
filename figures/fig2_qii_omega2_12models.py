@@ -117,10 +117,19 @@ def main() -> None:
     ax.invert_yaxis()
     ax.set_ylim(11.65, -0.85)
     ax.set_xlim(0.45, 1.08)
-    ax.set_xlabel("Score at Unlabelled $l^*$ (Dark bar = QII$_{S4}$, Light bar = True-Query box-AUC)")
+    from scipy.stats import mannwhitneyu
+    ssl_recs = [r for r in records if MODEL_FAMILY[r["model_id"]] == "SSL"]
+    lt_recs = [r for r in records if MODEL_FAMILY[r["model_id"]] in ("label", "text")]
+    u_qii, p_qii = mannwhitneyu([r["qii"] for r in ssl_recs], [r["qii"] for r in lt_recs], alternative="two-sided")
+    u_auc, p_auc = mannwhitneyu([r["auc"] for r in ssl_recs], [r["auc"] for r in lt_recs], alternative="two-sided")
+    rec_by_id = {r["model_id"]: r for r in records}
+    h1_pair_diff = rec_by_id["dino_vits16"]["qii"] - rec_by_id["deit3_small_patch16_224"]["qii"]
+
+    ax.set_xlabel("Score at Unlabelled $l^*$ (Dark = QII$_{S4}$, Light = box-AUC; image-level 95% CI)")
     ax.set_title(
         "A. Universal Query-Blindness vs. Divergent Map Quality\n"
-        "SSL (7) vs. Label+Text (4): QII$_{S4}$ $U=6$ ($p=0.164$, n.s.)  |  box-AUC $U=28/28$ ($p=0.0061$, zero overlap)",
+        f"SSL ({len(ssl_recs)}) vs. Label+Text ({len(lt_recs)}): QII$_{{S4}}$ $U={int(u_qii)}$ ($p={p_qii:.3f}$, n.s.)  |  "
+        f"box-AUC $U={int(u_auc)}/{len(ssl_recs)*len(lt_recs)}$ ($p={p_auc:.4f}$, zero overlap)",
         fontsize=8.6,
     )
 
@@ -176,15 +185,15 @@ def main() -> None:
         f"All 12: $\\rho = {rho_all:+.3f}$ ($p = {p_all:.3f}$)\n"
         f"Excl. MAE ($n=11$): $\\rho = {rho_nd:+.3f}$ ($p = {p_nd:.3f}$)\n"
         f"Decision: $|\\rho| < 0.80 \\Rightarrow$ keep both\n"
-        f"H1 (DINO$-$DeiT-III): $+0.0052 < 0.02$ min\n"
-        f"$\\Rightarrow$ H1 falsified",
+        f"H1 (DINO$-$DeiT-III): ${h1_pair_diff:+.4f} < 0.02$ min\n"
+        f"$\\Rightarrow$ QII saturated (H1 falsified)",
         transform=ax.transAxes, va="top", ha="left", fontsize=7.6,
         bbox=dict(boxstyle="round,pad=0.38", fc="#F8FAFC", ec="#94A3B8", lw=0.9),
     )
 
     ax.set_xlim(0.910, 1.012)
     ax.set_ylim(0.12, 0.96)
-    ax.set_xlabel("In-Manifold Query-Invariance Index QII$_{S4}$ at $l^*$")
+    ax.set_xlabel("In-Manifold Query-Invariance Index QII$_{S4}$ at $l^*$ (image-level 95% CI)")
     ax.set_ylabel("Unbiased Key Dominance $\\omega^2_{\\mathrm{key}}$ at $l^*$")
     ax.set_title("B. Fix 3 Dissociation: QII$_{S4}$ vs. $\\omega^2_{\\mathrm{key}}$ ($n = 12$)")
 

@@ -128,8 +128,8 @@ def main() -> None:
     ax.legend(loc="upper center", fontsize=7.4, ncol=2)
 
     fig.suptitle(
-        "Causal Mechanism of DeiT-III I1-S4 Gain (ImageNet-1K, N = 1,000, 5 Seeds, Exploratory Single-Recipe Analysis)",
-        fontsize=10.8, fontweight="bold", y=1.03,
+        "Causal Mechanism of DeiT-III I1-S4 Gain (ImageNet-1K, N = 1,000, 5 Seeds, Image-Level 95% CI, Exploratory Single-Recipe)",
+        fontsize=10.5, fontweight="bold", y=1.03,
     )
     save_figure(fig, args.out_dir, "fig7_deit3_i1_s4_mechanism")
 

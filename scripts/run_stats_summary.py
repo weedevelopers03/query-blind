@@ -136,7 +136,13 @@ def _read_m3_routing_table(path: Path) -> dict[str, np.ndarray]:
     if path.suffix == ".parquet":
         import pandas as pd  # optional dependency (available on Kaggle)
         df = pd.read_parquet(path, columns=["layer", "bss_norm", "y_bird", "place_bg", "area_tercile"])
-        return {k: df[k].to_numpy() for k in ("layer", "bss_norm", "y_bird", "place_bg", "area_tercile")}
+        return {
+            "layer": df["layer"].to_numpy(dtype=np.int64),
+            "bss_norm": df["bss_norm"].to_numpy(dtype=np.float64),
+            "y_bird": df["y_bird"].to_numpy(dtype=np.int64),
+            "place_bg": df["place_bg"].to_numpy(dtype=np.int64),
+            "area_tercile": C._parse_area_terciles(df["area_tercile"].to_numpy()),
+        }
     # CSV fallback (zero external deps)
     cols: dict[str, list] = {k: [] for k in ("layer", "bss_norm", "y_bird", "place_bg", "area_tercile")}
     with path.open("r", encoding="utf-8") as f:
@@ -145,13 +151,13 @@ def _read_m3_routing_table(path: Path) -> dict[str, np.ndarray]:
             cols["bss_norm"].append(float(row["bss_norm"]))
             cols["y_bird"].append(int(float(row["y_bird"])))
             cols["place_bg"].append(int(float(row["place_bg"])))
-            cols["area_tercile"].append(int(float(row["area_tercile"])))
+            cols["area_tercile"].append(row["area_tercile"])
     return {
         "layer": np.asarray(cols["layer"], dtype=np.int64),
         "bss_norm": np.asarray(cols["bss_norm"], dtype=np.float64),
         "y_bird": np.asarray(cols["y_bird"], dtype=np.int64),
         "place_bg": np.asarray(cols["place_bg"], dtype=np.int64),
-        "area_tercile": np.asarray(cols["area_tercile"], dtype=np.int64),
+        "area_tercile": C._parse_area_terciles(np.asarray(cols["area_tercile"])),
     }
 
 
@@ -276,6 +282,18 @@ def _load_h3_from_m4_dir(
     )
 
 
+def _resolve_ralr_report_path(pstr: str) -> Path | None:
+    p = Path(pstr)
+    if p.is_file():
+        return p
+    for fname in ("ralr_report.json", "ralr_cub_full5794_report.json", "ralr_openimages30k_report.json"):
+        cand = p / fname
+        if cand.exists():
+            return cand
+    matches = sorted(p.glob("ralr*report.json")) if p.is_dir() else []
+    return matches[0] if matches else None
+
+
 def _load_h5_from_ralr_dirs(ralr_specs: list[str]) -> dict[str, Any] | None:
     if not ralr_specs:
         return None
@@ -286,8 +304,8 @@ def _load_h5_from_ralr_dirs(ralr_specs: list[str]) -> dict[str, Any] | None:
         else:
             pstr = spec
             bname = Path(pstr).name
-        rep_p = Path(pstr) / "ralr_report.json"
-        if not rep_p.exists():
+        rep_p = _resolve_ralr_report_path(pstr)
+        if rep_p is None or not rep_p.exists():
             continue
         rep = _load_json(rep_p)
         mmap: dict[str, dict[str, float]] = {}
@@ -477,7 +495,16 @@ def main(argv=None):
             h2["per_model_delta_box_auc"], registry
         )
 
+    import subprocess
+    try:
+        git_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), stderr=subprocess.DEVNULL
+        ).decode().strip()
+    except Exception:
+        git_sha = "unknown"
+
     payload = {
+        "git_sha": git_sha,
         "holm_alpha": 0.05,
         "holm_family": holm_rows,
         "details": details,

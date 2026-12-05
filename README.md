@@ -1,38 +1,33 @@
-# Step 1 (guide §1): adapters + correctness suite
+# Query-Blind Localization: A Training-Free Causal Audit of Vision Foundation Models
 
-## What's here
-- `adapters/base.py` - shared fp32-softmax helper and the `token_layout()` dict shape.
-- `adapters/timm_vit.py` - DeiT-III, DINO, iBOT, MoCo v3, MAE, AugReg, DINOv2, DINOv2-reg
-  (any timm ViT built from plain pre-LN `Block`s). Also covers TS-CAM: it's DeiT-S under the
-  hood, so it needs no separate file for the q/k/v extraction this step is about.
-- `adapters/open_clip_vit.py` - OpenCLIP ViTs (`nn.MultiheadAttention`-based). q/k/v are
-  recomputed by splitting `in_proj_weight` rather than fighting the fused SDPA path (§1.2);
-  scoped to CLS-pooled models (Sets C/F), not attentional-pool OpenCLIP variants.
-- `adapters/map_head.py` - SigLIP 2 / Perception Encoder (MAP head, no [CLS]). **Contains a
-  real assumption beyond the guide - see "Needs your/supervisor's sign-off" below.**
-- `tests/test_correctness.py` - guide §1.3's five tests. 1-3 run now and pass; 4-5 are `skip`ped
-  with a reason, not faked (see "Can't run here" below).
-- `configs/checkpoints.yaml` - the §1.4 registry schema. Only the guide's own `dino_vits16`
-  example is verified; the other four rows are placeholders (`verify: true`) for the checkpoints
-  the test suite uses, not populated from real model cards yet.
+Reproducible codebase for the MS Thesis and conference paper audit of how pretraining supervision routes object vs. shortcut information in frozen Vision Transformers (**Zoo-12** full audit + **VOC07** exact LOST/TokenCut discovery + **Zoo-24** scaling audit).
 
-Run the suite: `cd repo && python -m pytest tests/test_correctness.py -v` → 11 passed, 2 skipped.
+- **OSF Pre-Registration:** <https://osf.io/qtj86> (pre-registration split-freeze commit recorded in `GIT_SHA`: `e3a9cf0f889173208c88b747951be5ad71a6cfd6`)
+- **Automated Correctness & Regression Suite:** `make test` (runs all 18 test modules in `tests/`, including Guide §1.3 reconstruction tests)
+- **Publication Figures (Figures 1–9):** `make figures` (regenerates all 9 figures verbatim from archived JSON/CSV reports)
 
-## Needs your/supervisor's sign-off
-`map_head.py` extends the guide to get a per-layer QII sweep out of a model that only pools
-once. It reuses the MAP head's fixed probe query and its own k/v projection at whatever depth
-you probe, on the reading that "same fixed query, different depth's keys" is a sound way to ask
-the query-invariance question at that depth. That's my extension, not something the guide states
-- flag it before this feeds into real numbers. The docstring in that file has the full reasoning.
+## Repository Layout
 
-## Can't run here
-This sandbox has no route to Hugging Face Hub or any weights CDN (see the network allowlist -
-pypi/npm/github only), so:
-- Tests 4-5 (register-norm separation, DINO/LOST replication) need real trained weights (test 5
-  also needs the DINO-paper images and a LOST implementation) that can't be fetched here. Both
-  are marked `skip` with why, not stubbed to pass.
-- `configs/checkpoints.yaml` can't be filled in against real model cards from here either.
+| Path | Purpose |
+|---|---|
+| `adapters/` | Unified frozen ViT adapters (`timm_vit.py`, `open_clip_vit.py`, `map_head.py`, `dinov3_hf.py`) & DINO bicubic PE interpolation (`pos_embed_interp.py`) |
+| `measures/` | Observational measures: **M1** QII (`qii.py`), **M2** unbiased `ω²_key` (`keydom.py`), **M3** Kobayashi routing & Lappe–Giese `RR` (`routing.py`), **M4** debiased CKA / Procrustes / cosine mKNN (`similarity.py`) |
+| `interventions/` | Forward-pass causal edits: zero-edit-verified hooks (`forward_ops.py`), **I1** query replacement & **I2** equal-count token knockout (`i1_i2.py`), exploratory **I5** (`i5_cls_rand.py`) |
+| `ralr/` | Training-free Routing-Aware Localization Readout (`readout.py`) & exact official LOST / TokenCut object discovery (`discovery.py`) |
+| `eval/` | Canonical coordinate/box transforms (`preprocess.py`) & localization metrics with explicit `tunes_on_boxes` tags (`metrics.py`) |
+| `stats/` | Pre-registered 5-test Holm–Bonferroni family, crossed REML LMM, H2b IUT conjunction, H3 multi-cell Bonferroni, H5 sign test, and §10.3 confound regression (`confirmatory.py`) |
+| `scripts/` | Reproducible experiment runners for Pilot-8, Zoo-12, full CUB-5,794, OpenImages30k, DeiT-III A2 mass shift, VOC07 (`N=5,011`), and Zoo-24 (`24` ViTs) |
+| `figures/` | Publication figure scripts `fig1`–`fig9` (300-DPI PNG + vector PDF) |
+| `configs/` | Verified checkpoint registry (`checkpoints.yaml`), license inventory (`licenses.md`), and SHA-256 frozen dataset splits (`splits/`) |
+| `docs/` | OSF pre-registration protocol (`osf_preregistration.md`) |
+| `tests/` | Full unit, mutation, and end-to-end smoke test suite (`make test`) |
 
-Both are ready to run as-is once there's an environment with internet/HF access - worth deciding
-now whether that's Colab, a lab machine, or somewhere else, since it changes how the rest of this
-gets built.
+## Quickstart
+
+```bash
+# Run the full test suite (all 18 test files, ~135 tests)
+make test
+
+# Regenerate all 9 publication figures from archived results
+make figures RESULTS_DIR=../zoo12_summaries FIG_OUT=../thesis_draft/figures
+```

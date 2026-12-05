@@ -14,6 +14,7 @@ figures:
 	MPLCONFIGDIR=/tmp/mpl $(PYTHON) figures/fig6_h4_registers.py --results_dir $(RESULTS_DIR) --out_dir $(FIG_OUT)
 	MPLCONFIGDIR=/tmp/mpl $(PYTHON) figures/fig7_deit3_i1_s4_mechanism.py --results_dir $(RESULTS_DIR) --out_dir $(FIG_OUT)
 	MPLCONFIGDIR=/tmp/mpl $(PYTHON) figures/fig8_voc07_discovery.py --results_dir $(RESULTS_DIR) --out_dir $(FIG_OUT)
+	MPLCONFIGDIR=/tmp/mpl $(PYTHON) figures/fig9_zoo24_scaling.py --results_dir $(RESULTS_DIR) --out_dir $(FIG_OUT)
 
 test:
-	$(PYTHON) -m pytest tests/test_registry.py tests/test_stats.py tests/test_preprocess.py tests/test_pe_interpolation.py tests/test_deit3_mass_shift.py tests/test_ralr_openimages.py tests/test_ralr_cub_full.py tests/test_voc07_discovery.py tests/test_zoo24_core.py -v
+	$(PYTHON) -m pytest tests/ -v

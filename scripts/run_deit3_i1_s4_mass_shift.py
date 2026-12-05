@@ -98,9 +98,9 @@ def analyze_attention_mass_shift(
         counts = mask.sum(axis=1)
         valid = counts > 0
         per_tok = np.where(valid, d_mass / np.maximum(counts, 1), np.nan)
-        m_d, lo_d, hi_d = bootstrap_ci(d_mass, seed=seed)
-        m_t, _, _ = bootstrap_ci(true_mass, seed=seed)
-        m_s, _, _ = bootstrap_ci(s4_mass, seed=seed)
+        m_d, lo_d, hi_d = bootstrap_ci(d_mass, n_resamples=2000, seed=seed)
+        m_t, _, _ = bootstrap_ci(true_mass, n_resamples=2000, seed=seed)
+        m_s, _, _ = bootstrap_ci(s4_mass, n_resamples=2000, seed=seed)
         # Seed SD of mean mass shift
         seed_means = [(a_s4_seeds[s] * mask - a_true * mask).sum(axis=1).mean() for s in range(S)]
         return {
@@ -222,10 +222,11 @@ def run_one_model(
     n_img = len(samples)
     last_l = adapter.n_blocks(model) - 1
 
-    # Precompute GT masks & patch FG masks
+    # Precompute GT masks & patch FG masks using model's true token grid (supports /16 and /14)
     gt_pixel_masks = []
     fg_patch_list = []
-    grid = (target_size // 16, target_size // 16)
+    dummy_x = torch.zeros((1, 3, target_size, target_size), device=device)
+    grid = tuple(adapter.token_layout(model, dummy_x)["grid"])
     imgs_tensor = []
     for s in samples:
         with Image.open(s.image_path) as im:
@@ -384,9 +385,13 @@ def main(argv=None):
         "n_images": len(samples),
         "models": results,
     }
-    (out_dir / "deit3_i1_s4_mass_shift.json").write_text(json.dumps(payload, indent=2))
+    tmp_j = out_dir / "deit3_i1_s4_mass_shift.json.tmp"
+    tmp_j.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp_j.replace(out_dir / "deit3_i1_s4_mass_shift.json")
     md = format_markdown(results)
-    (out_dir / "summary_deit3_i1_s4_mass_shift.md").write_text(md)
+    tmp_m = out_dir / "summary_deit3_i1_s4_mass_shift.md.tmp"
+    tmp_m.write_text(md, encoding="utf-8")
+    tmp_m.replace(out_dir / "summary_deit3_i1_s4_mass_shift.md")
     print("\n" + md, flush=True)
     print("=== COPY THIS JSON BACK ===")
     print(json.dumps(payload, indent=2))

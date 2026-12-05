@@ -529,6 +529,22 @@ def _balanced_bg_main_effect(
     return float(0.5 * ((np.nanmean(m01) - np.nanmean(m00)) + (np.nanmean(m11) - np.nanmean(m10))))
 
 
+def _parse_area_terciles(area_tercile: np.ndarray) -> np.ndarray:
+    """Normalize Waterbirds area terciles to integer {0, 1, 2} from ints or {'small','medium','large'}."""
+    raw = np.asarray(area_tercile).reshape(-1)
+    if raw.dtype.kind in ("i", "u", "f"):
+        return raw.astype(np.int64)
+    mapping = {"small": 0, "medium": 1, "large": 2, "0": 0, "1": 1, "2": 2}
+    out = np.empty(raw.size, dtype=np.int64)
+    for i, v in enumerate(raw):
+        s = str(v).strip().lower()
+        if s in mapping:
+            out[i] = mapping[s]
+        else:
+            out[i] = int(float(s))
+    return out
+
+
 def test_h2b_m3_leg(
     bss_by_model: dict[str, np.ndarray],
     y_bird: np.ndarray,
@@ -545,7 +561,7 @@ def test_h2b_m3_leg(
     """
     y_bird = np.asarray(y_bird, dtype=np.int64).reshape(-1)
     place_bg = np.asarray(place_bg, dtype=np.int64).reshape(-1)
-    area_tercile = np.asarray(area_tercile, dtype=np.int64).reshape(-1)
+    area_tercile = _parse_area_terciles(area_tercile)
     N = int(y_bird.size)
     objectives = objectives or {}
 
@@ -614,9 +630,9 @@ def test_h2b_m3_leg(
             bi = boot_idx[s:e]  # (C, N)
             vals = a[bi]
             def _cmean(cmask: np.ndarray) -> np.ndarray:
-                m = cmask[bi]
+                m = cmask[bi] & np.isfinite(vals)
                 cnt = np.maximum(m.sum(axis=1), 1)
-                return (vals * m).sum(axis=1) / cnt
+                return np.where(m, vals, 0.0).sum(axis=1) / cnt
             out[s:e] = 0.5 * ((_cmean(c01) - _cmean(c00)) + (_cmean(c11) - _cmean(c10)))
         return out
 
@@ -830,13 +846,30 @@ def test_h3_m4_artifact_sensitivity(
     if ds.size == 0 or dc.size == 0:
         return {"id": "H3", "cell": label, "p_raw": float("nan"), "rand_gap_ok": False}
 
-    rng = np.random.default_rng(seed)
-    bs_same = ds[rng.integers(0, ds.size, size=(n_boot, ds.size))].mean(axis=1)
-    bs_cross = dc[rng.integers(0, dc.size, size=(n_boot, dc.size))].mean(axis=1)
-    p_same = bootstrap_two_sided_p(bs_same, 0.0)
-    p_cross = bootstrap_two_sided_p(bs_cross, 0.0)
+    # Evaluate single-split uncertainty directly (NEVER bootstrap the mean of split-half
+    # draws, which would spuriously deflate SE by sqrt(len(ds))).
     mean_same = float(ds.mean())
     mean_cross = float(dc.mean())
+    sd_same = float(ds.std(ddof=1)) if ds.size > 1 else 0.0
+    sd_cross = float(dc.std(ddof=1)) if dc.size > 1 else 0.0
+    ci_same = list(bootstrap_ci_at_alpha(ds, 0.05))
+    ci_cross = list(bootstrap_ci_at_alpha(dc, 0.05))
+
+    def _split_two_sided_p(arr: np.ndarray, mu: float, sd: float) -> float:
+        p_emp = bootstrap_two_sided_p(arr, 0.0)
+        if sd <= 1e-12:
+            return 0.0 if abs(mu) > 1e-12 else 1.0
+        p_z = float(2.0 * stats.norm.sf(abs(mu) / sd))
+        # When empirical split-half CI includes 0, never let normal tail beat empirical p;
+        # when empirical splits are 100% on one side of 0 (floor 1/(S+1)), normal tail avoids
+        # artificially capping multi-cell Bonferroni p at K/(S+1) while using exact single-split SD.
+        ci_lo, ci_hi = bootstrap_ci_at_alpha(arr, 0.05)
+        if ci_lo <= 0.0 <= ci_hi:
+            return max(p_emp, p_z)
+        return max(p_z, 1.0 / (max(int(n_boot), 1) + 1.0))
+
+    p_same = _split_two_sided_p(ds, mean_same, sd_same)
+    p_cross = _split_two_sided_p(dc, mean_cross, sd_cross)
 
     # Conjunction: BOTH same-half and cross-half must be < 0
     dir_ok = (mean_same < 0.0 and mean_cross < 0.0)
@@ -844,8 +877,8 @@ def test_h3_m4_artifact_sensitivity(
     rand_gap = (float(tau_c0_c1_rand) - float(tau_c0_c1)) if tau_c0_c1_rand is not None else None
     rand_gap_ok = bool(rand_gap is not None and rand_gap >= min_rand_gap)
 
-    # Pass the more conservative bootstrap distribution (larger p) for Holm step CI
-    dom_boot = bs_same if p_same >= p_cross else bs_cross
+    # Pass the more conservative split-half distribution (larger p) for Holm step CI
+    dom_boot = ds if p_same >= p_cross else dc
     return {
         "id": "H3",
         "cell": label,
@@ -854,11 +887,13 @@ def test_h3_m4_artifact_sensitivity(
         "rand_gap": round(rand_gap, 4) if rand_gap is not None else None,
         "rand_gap_ok": rand_gap_ok,
         "mean_delta_same": mean_same,
-        "ci95_same": list(bootstrap_ci_at_alpha(bs_same, 0.05)),
+        "ci95_same": ci_same,
         "p_same": p_same,
+        "p_same_empirical_splits": bootstrap_two_sided_p(ds, 0.0),
         "mean_delta_cross": mean_cross,
-        "ci95_cross": list(bootstrap_ci_at_alpha(bs_cross, 0.05)),
+        "ci95_cross": ci_cross,
         "p_cross": p_cross,
+        "p_cross_empirical_splits": bootstrap_two_sided_p(dc, 0.0),
         "both_below_noise": dir_ok,
         "p_raw": p_comb,
         "boot_samples": dom_boot,
@@ -903,6 +938,8 @@ def test_h3_m4_multicell(
     all_registered_conditions_met = bool(
         len(triggered) > 0 and c1_rand_verified_on_same_zoo and (r3_min_gap is not None and r3_min_gap >= 0.10)
     )
+    # If C1_rand was explicitly supplied to verify the gate and failed, gate p_raw to 1.0
+    p_raw_effective = p_bonf if (c1_rand_source is None or all_registered_conditions_met) else 1.0
 
     per_cell_clean = [{k: v for k, v in c.items() if k != "boot_samples"} for c in valid]
     out: dict[str, Any] = {
@@ -917,7 +954,8 @@ def test_h3_m4_multicell(
         "strongest_delta_cross": round(float(best["mean_delta_cross"]), 4),
         "strongest_tau_c0_c1": round(float(best["tau_c0_c1"]), 4),
         "min_cell_p_raw": float(best["p_raw"]),
-        "p_raw": p_bonf,
+        "p_raw_bonf_unconditional": p_bonf,
+        "p_raw": p_raw_effective,
         "rand_gap_ok_cells": rand_ok_cells,
         "r3_min_rand_gap": r3_min_gap,
         "c1_rand_source": c1_rand_source,
@@ -954,12 +992,16 @@ def test_h5_ralr_sign_test(
             n = len(vals)
             wins = sum(1 for v in vals if v > 0.0)
             p_two = float(stats.binomtest(wins, n, 0.5, alternative="two-sided").pvalue) if n > 0 else float("nan")
+            dir_ok = bool(n > 0 and wins > n / 2.0)
+            p_guarded = p_two if dir_ok else (1.0 if n > 0 else float("nan"))
             return {
                 "n": n,
                 "wins": wins,
                 "losses_or_ties": n - wins,
                 "mean_delta": float(np.mean(vals)) if n > 0 else float("nan"),
+                "predicted_direction_ok": dir_ok,
                 "p_two_sided": p_two,
+                "p_direction_guarded": p_guarded,
             }
 
         prim_auc = _sign_block(prim_ids, "delta_box_auc")
@@ -973,8 +1015,8 @@ def test_h5_ralr_sign_test(
             "secondary_otsu_excl_mae": sec_otsu_prim,
             "secondary_otsu_all": sec_otsu_all,
         }
-        if np.isfinite(prim_auc["p_two_sided"]):
-            primary_p_list.append((bname, prim_auc["p_two_sided"]))
+        if np.isfinite(prim_auc["p_direction_guarded"]):
+            primary_p_list.append((bname, prim_auc["p_direction_guarded"]))
 
     # Gate G3 rule: >=2 of 3 benchmarks must clear Holm on primary box-AUC.
     # For the single Holm-family entry representing H5 (Gate G3 >=2 benchmarks), the exact

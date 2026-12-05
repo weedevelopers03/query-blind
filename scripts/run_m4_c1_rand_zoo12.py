@@ -56,8 +56,11 @@ def main(argv=None):
     )
     image_items = [(s.image_id, s.image_path) for s in samples]
     n_img = len(image_items)
-    rng = np.random.default_rng(0)
-    r3_patch_idx = np.stack([np.sort(rng.choice(196, size=args.r3_patches, replace=False)) for _ in range(n_img)], axis=0)
+    idx_file = Path(args.m4_dir) / "r3_patch_indices.npy"
+    if idx_file.exists():
+        r3_patch_idx = np.load(idx_file)
+    else:
+        r3_patch_idx = sim_mod.sample_r3_patch_indices(n_img, n_patches=196, n_sample=args.r3_patches, seed=0)
 
     cache_dir = Path(args.m4_dir) / "feature_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -90,7 +93,16 @@ def main(argv=None):
             flush=True,
         )
 
+    import subprocess
+    try:
+        git_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), stderr=subprocess.DEVNULL
+        ).decode().strip()
+    except Exception:
+        git_sha = "unknown"
+
     payload = {
+        "git_sha": git_sha,
         "dataset": "imagenet_1k",
         "n_images": n_img,
         "n_models": len(model_ids),
@@ -101,7 +113,9 @@ def main(argv=None):
     }
     out_p = Path(args.out_json)
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    out_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp_p = out_p.with_suffix(".json.tmp")
+    tmp_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp_p.replace(out_p)
     print(f"\nSaved 12-model C1_rand control -> {out_p} ({payload['elapsed_sec']}s)", flush=True)
 
 

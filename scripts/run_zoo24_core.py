@@ -116,6 +116,7 @@ def verify_checkpoint_correctness(
     *,
     expected_registers: int = 0,
     tol: float = CORRECTNESS_TOL,
+    enforce_register_norm: bool = False,
 ) -> dict:
     """Run Guide §1.3 Tests 1-4 on the live loaded checkpoint before extraction. Raises on any failure."""
     g = torch.Generator(device="cpu").manual_seed(0)
@@ -207,6 +208,16 @@ def verify_checkpoint_correctness(
         reg_mean = float(norms_last[reg_idx].mean().item())
         patch_med = float(norms_last[layout["patch_idx"]].median().item())
         reg_ratio = round(reg_mean / max(patch_med, 1e-12), 4)
+        if enforce_register_norm and reg_mean <= patch_med:
+            raise RuntimeError(
+                f"Guide §1.3 Test 4 FAILED: register mean norm ({reg_mean:.3f}) <= patch median ({patch_med:.3f})"
+            )
+
+    try:
+        from adapters.pos_embed_interp import interpolation_path
+        pe_interp = interpolation_path(model)
+    except Exception:
+        pe_interp = {"path": "not_applicable"}
 
     return {
         "attn_recon_max_err": attn_err,
@@ -217,6 +228,7 @@ def verify_checkpoint_correctness(
         "bright_square_pass": True,
         "n_registers_verified": len(reg_idx),
         "register_norm_ratio_random_img": reg_ratio,
+        "pos_embed_interpolation": pe_interp,
     }
 
 
@@ -439,7 +451,12 @@ def run_one_model_core(
 
     # Guide §1.3 mandatory pre-run correctness gate (Tests 1-4)
     correctness = verify_checkpoint_correctness(
-        adapter, model, target_size, device, expected_registers=int(rm.get("registers", 0)),
+        adapter,
+        model,
+        target_size,
+        device,
+        expected_registers=int(rm.get("registers", 0)),
+        enforce_register_norm=(not smoke_random),
     )
 
     tf = build_image_transform(target_size, mean, std)
@@ -740,6 +757,10 @@ def _h1_block(subset: list[dict]) -> dict | None:
     sup = [r for r in subset if r["objective_group"] == "Label/Text"]
     if not ssl or not sup:
         return None
+    ssl_qii = [r["model_summary"]["qii_s4_at_l_star"] for r in ssl]
+    sup_qii = [r["model_summary"]["qii_s4_at_l_star"] for r in sup]
+    u_qii = mannwhitneyu(ssl_qii, sup_qii, alternative="two-sided")
+
     ssl_auc = [r["model_summary"]["clean_box_auc_at_l_star"] for r in ssl]
     sup_auc = [r["model_summary"]["clean_box_auc_at_l_star"] for r in sup]
     u_auc = mannwhitneyu(ssl_auc, sup_auc, alternative="two-sided")
@@ -750,6 +771,10 @@ def _h1_block(subset: list[dict]) -> dict | None:
     return {
         "n_ssl": len(ssl),
         "n_label_text": len(sup),
+        "ssl_mean_qii_s4": round(float(np.mean(ssl_qii)), 4),
+        "label_text_mean_qii_s4": round(float(np.mean(sup_qii)), 4),
+        "qii_s4_mann_whitney_u": float(u_qii.statistic),
+        "qii_s4_p_two_sided": float(u_qii.pvalue),
         "ssl_mean_auc": round(float(np.mean(ssl_auc)), 4),
         "ssl_min_auc": round(float(np.min(ssl_auc)), 4),
         "label_text_mean_auc": round(float(np.mean(sup_auc)), 4),

@@ -132,18 +132,25 @@ def _upsample_norm_batch(grids: torch.Tensor, target_size: int) -> torch.Tensor:
     return ((flat - mn) / span).reshape(B, target_size, target_size)
 
 
-def _lost_continuous_batch(k_patch: torch.Tensor) -> torch.Tensor:
-    """Vectorized continuous LOST seed-expansion map on (B, H, N, d_h) -> (B, N)."""
+def _lost_continuous_batch(k_patch: torch.Tensor, k_seed_pool: int = 100) -> torch.Tensor:
+    """Vectorized continuous LOST seed-expansion map on (B, H, N, d_h) -> (B, N).
+
+    Matches official LOST (Siméoni et al., BMVC 2021) top-k lowest-degree seed expansion:
+    S = {q in top-k lowest-degree patches : A[p*, q] > 0} U {p*}.
+    """
     B, H, N, d_h = k_patch.shape
     kf = k_patch.transpose(1, 2).reshape(B, N, H * d_h).float()
     kf = F.normalize(kf, dim=-1, eps=1e-8)
     A = torch.bmm(kf, kf.transpose(1, 2))  # (B, N, N)
     pos = (A > 0).float()
     deg = pos.sum(dim=-1)  # (B, N)
-    # Seed = lowest-degree patch; S = seed + patches positively correlated with seed
-    seed_idx = deg.argmin(dim=-1)  # (B,)
+    k_eff = min(int(k_seed_pool), N)
+    order = torch.argsort(deg, dim=-1, stable=True)  # (B, N)
+    seed_idx = order[:, 0]  # (B,)
+    in_top_k = torch.zeros((B, N), dtype=torch.bool, device=A.device)
+    in_top_k.scatter_(1, order[:, :k_eff], True)
     row_seed = A[torch.arange(B, device=A.device), seed_idx]  # (B, N)
-    in_S = (row_seed > 0).float()
+    in_S = ((row_seed > 0) & in_top_k).float()
     in_S[torch.arange(B, device=A.device), seed_idx] = 1.0
     score = torch.bmm(A, in_S.unsqueeze(-1)).squeeze(-1)  # (B, N)
     return torch.clamp(score, min=0.0)
@@ -299,7 +306,7 @@ def run_one_model_openimages(
         pn_b = pn_ls[st:en]
         med = pn_b.median(dim=1, keepdim=True).values
         mad = (pn_b - med).abs().median(dim=1, keepdim=True).values
-        out_b = (pn_b > (med + 5.0 * mad)).to(device)
+        out_b = ((mad > 0) & (pn_b > (med + 5.0 * mad))).to(device)
         m_noout = m_ls.masked_fill(out_b, 0.0)
         # lost_l_star continuous
         m_lost = _lost_continuous_batch(kp_ls[st:en].to(device).float())
@@ -398,7 +405,9 @@ def run_one_model_openimages(
     }
 
     (out_dir / "models").mkdir(parents=True, exist_ok=True)
-    (out_dir / "models" / f"{model_id}.json").write_text(json.dumps(res, indent=2))
+    tmp_p = out_dir / "models" / f"{model_id}.json.tmp"
+    tmp_p.write_text(json.dumps(res, indent=2), encoding="utf-8")
+    tmp_p.replace(out_dir / "models" / f"{model_id}.json")
     print(
         f"[{model_id}] DONE in {res['total_sec']:.1f}s | "
         f"boxAUC: {res['methods']['cls_l_star']['box_auc']['mean']:.3f}->{res['methods']['ralr_adaptive']['box_auc']['mean']:.3f} | "

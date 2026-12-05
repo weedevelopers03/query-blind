@@ -558,33 +558,33 @@ def _r3_cka_matrix_shared_gram(
                     dxj_acc[i, j] += diag_v[j]
                     cnt_acc[i, j] += 1
         else:
-            # Zero-allocation masked HSIC_1 using m in {0,1}^B:
-            #   sum(Ki_sub * Kj_sub) = m^T (Ki * Kj) m
-            #   row_sum(Ki_sub)      = (Ki @ m) * m
-            grams_sq = [G * G for G in grams]
+            # Zero-allocation masked HSIC_1 using m in {0,1}^B, accumulated strictly in fp64
+            # to match C0 precision and prevent fp32 cancellation drift on CUDA.
+            grams64 = [G.to(torch.float64) for G in grams]
+            grams64_sq = [G * G for G in grams64]
             for i in range(M):
                 oi = outs_b[i]
-                Gi = grams[i]
-                Gi2 = grams_sq[i]
+                Gi = grams64[i]
+                Gi2 = grams64_sq[i]
                 for j in range(i + 1, M):
                     valid = ~(oi | outs_b[j])
                     nb = int(valid.sum().item())
                     if nb < 4:
                         continue
-                    m_vec = valid.to(dt_g)
-                    Gj = grams[j]
-                    Gj2 = grams_sq[j]
-                    rsi = ((Gi @ m_vec) * m_vec).to(torch.float64)
-                    rsj = ((Gj @ m_vec) * m_vec).to(torch.float64)
+                    m_vec = valid.to(torch.float64)
+                    Gj = grams64[j]
+                    Gj2 = grams64_sq[j]
+                    rsi = (Gi @ m_vec) * m_vec
+                    rsj = (Gj @ m_vec) * m_vec
                     si = rsi.sum()
                     sj = rsj.sum()
                     c_div = float(nb * (nb - 3))
                     c_t2 = 1.0 / float((nb - 1) * (nb - 2))
                     c_t3 = 2.0 / float(nb - 2)
 
-                    t1_ij = ((Gi * Gj) @ m_vec).to(torch.float64).dot(m_vec.to(torch.float64))
-                    t1_ii = (Gi2 @ m_vec).to(torch.float64).dot(m_vec.to(torch.float64))
-                    t1_jj = (Gj2 @ m_vec).to(torch.float64).dot(m_vec.to(torch.float64))
+                    t1_ij = ((Gi * Gj) @ m_vec).dot(m_vec)
+                    t1_ii = (Gi2 @ m_vec).dot(m_vec)
+                    t1_jj = (Gj2 @ m_vec).dot(m_vec)
 
                     num_acc[i, j] += float(((t1_ij + si * sj * c_t2 - c_t3 * torch.dot(rsi, rsj)) / c_div).item())
                     dxi_acc[i, j] += float(((t1_ii + si * si * c_t2 - c_t3 * torch.dot(rsi, rsi)) / c_div).item())
@@ -844,9 +844,21 @@ def split_half_tau_test(
         "tau_noise": _summ(tau_noise_arr),
         "tau_same_half": _summ(tau_same_arr),
         "tau_cross_half": _summ(tau_cross_arr),
-        "diff_same_minus_noise": {**s_same, "below_noise_ci_excl0": bool(s_same["ci95_high"] < 0.0)},
-        "diff_cross_minus_noise": {**s_cross, "below_noise_ci_excl0": bool(s_cross["ci95_high"] < 0.0)},
-        "diff_full_minus_noise": {**s_full, "below_noise_ci_excl0": bool(s_full["ci95_high"] < 0.0)},
+        "diff_same_minus_noise": {
+            **s_same,
+            "below_noise_ci_excl0": bool(s_same["ci95_high"] < 0.0),
+            "samples": [round(float(x), 6) for x in diff_same if np.isfinite(x)],
+        },
+        "diff_cross_minus_noise": {
+            **s_cross,
+            "below_noise_ci_excl0": bool(s_cross["ci95_high"] < 0.0),
+            "samples": [round(float(x), 6) for x in diff_cross if np.isfinite(x)],
+        },
+        "diff_full_minus_noise": {
+            **s_full,
+            "below_noise_ci_excl0": bool(s_full["ci95_high"] < 0.0),
+            "samples": [round(float(x), 6) for x in diff_full if np.isfinite(x)],
+        },
         "mat_c0_full": mat_c0_full,
         "mat_c1_full": mat_c1_full,
     }

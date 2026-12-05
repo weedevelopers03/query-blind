@@ -56,8 +56,21 @@ def main() -> None:
     # Panel C data (Grounding: Spearman rho with localization map IoU)
     cka_iou_c0 = [d["spearman_rho"] for d in get_metric("R3", "cka", "map_iou_spearman_c0")]
     cka_iou_c1 = [d["spearman_rho"] for d in get_metric("R3", "cka", "map_iou_spearman_c1")]
+    proc_iou_c0 = [d["spearman_rho"] for d in get_metric("R3", "procrustes", "map_iou_spearman_c0")]
+    proc_iou_c1 = [d["spearman_rho"] for d in get_metric("R3", "procrustes", "map_iou_spearman_c1")]
     mknn_iou_c0 = [d["spearman_rho"] for d in get_metric("R3", "mknn", "map_iou_spearman_c0")]
     mknn_iou_c1 = [d["spearman_rho"] for d in get_metric("R3", "mknn", "map_iou_spearman_c1")]
+
+    # Compute exact OUT vs rand gap directly from loaded JSONs
+    r3_gaps = [r3_cka[i] - r3_rand[i] for i in range(len(layers))]
+    gap_lo, gap_hi = min(r3_gaps), max(r3_gaps)
+    stats_p = args.results_dir / "confirmatory_stats_zoo12_final.json"
+    p_adj_h3 = 0.0032
+    if stats_p.exists():
+        st_j = json.loads(stats_p.read_text())
+        for row in st_j.get("holm_family", []):
+            if row.get("id") == "H3" and row.get("p_adj") is not None:
+                p_adj_h3 = float(row["p_adj"])
 
     fig, axes = plt.subplots(1, 3, figsize=(14.0, 4.6), constrained_layout=True)
 
@@ -84,7 +97,7 @@ def main() -> None:
     )
     ax.text(
         0.12, 0.56,
-        "OUT vs. rand gap:\n$-0.836$ to $-0.631$\n(req. $\\geq 0.10$)",
+        f"OUT vs. rand gap:\n${gap_lo:.3f}$ to ${gap_hi:.3f}$\n(req. $\\geq 0.10$)",
         fontsize=7.7, color="#7F1D1D", va="center",
         bbox=dict(boxstyle="round,pad=0.35", fc="#FEF2F2", ec="#FCA5A5", lw=0.9),
     )
@@ -112,9 +125,11 @@ def main() -> None:
                     color="#991B1B" if i < 3 else "#1E293B")
 
     ax.annotate(
-        "l11:R2 does NOT collapse\n(7/8 cells pass 8× Bonf.;\n$p_{\\mathrm{adj}}=0.0032$)",
-        xy=(3, r2_cka[3]), xytext=(1.05, 0.20),
-        fontsize=7.7, color="#1E293B",
+        f"Monotonic recovery with depth:\n"
+        f"{r2_cka[0]:.3f} $\\rightarrow$ {r2_cka[1]:.3f} $\\rightarrow$ {r2_cka[2]:.3f} $\\rightarrow$ {r2_cka[3]:.3f}\n"
+        f"(7/8 cells < noise; $p_{{\\mathrm{{adj}}}}={p_adj_h3:.4f}$)",
+        xy=(3, r2_cka[3]), xytext=(1.22, 0.42),
+        fontsize=7.3, color="#1E293B",
         bbox=dict(boxstyle="round,pad=0.35", fc="#F8FAFC", ec="#94A3B8", lw=0.9),
         arrowprops=dict(arrowstyle="->", color="#475569", lw=1.1),
     )
@@ -123,28 +138,31 @@ def main() -> None:
     ax.set_ylim(-0.02, 1.07)
     ax.set_ylabel("Pairwise Rank Correlation (Kendall's $\\tau_b$)")
     ax.set_xlabel("Transformer Block (Layer Fraction)")
-    ax.set_title("B. Mean-Pooled Patches (R2): 3/4 Layers Collapse")
+    ax.set_title("B. Mean-Pooled Patches (R2): Monotonic Recovery")
     ax.legend(loc="lower left", fontsize=7.4)
 
     # --- Panel C: Grounding — Spearman rho(Similarity, Localization Map IoU) ---
     ax = axes[2]
-    w = 0.19
-    ax.bar(x - 1.5 * w, cka_iou_c0, width=w, color="#F87171", edgecolor="#991B1B", lw=0.7, label="R3 CKA (Raw C0)")
-    ax.bar(x - 0.5 * w, cka_iou_c1, width=w, color="#991B1B", edgecolor="#450A0A", lw=0.7, label="R3 CKA (OUT-Masked C1)")
-    ax.bar(x + 0.5 * w, mknn_iou_c0, width=w, color="#93C5FD", edgecolor="#1D4ED8", lw=0.7, label="R3 mKNN (Raw C0)")
-    ax.bar(x + 1.5 * w, mknn_iou_c1, width=w, color="#1D4ED8", edgecolor="#1E3A8A", lw=0.7, label="R3 mKNN (OUT-Masked C1)")
+    w = 0.13
+    ax.bar(x - 2.5 * w, cka_iou_c0, width=w, color="#F87171", edgecolor="#991B1B", lw=0.65, label="CKA C0")
+    ax.bar(x - 1.5 * w, cka_iou_c1, width=w, color="#991B1B", edgecolor="#450A0A", lw=0.65, label="CKA C1")
+    ax.bar(x - 0.5 * w, proc_iou_c0, width=w, color="#C4B5FD", edgecolor="#6D28D9", lw=0.65, label="Proc. C0")
+    ax.bar(x + 0.5 * w, proc_iou_c1, width=w, color="#6D28D9", edgecolor="#4C1D95", lw=0.65, label="Proc. C1")
+    ax.bar(x + 1.5 * w, mknn_iou_c0, width=w, color="#93C5FD", edgecolor="#1D4ED8", lw=0.65, label="mKNN C0")
+    ax.bar(x + 2.5 * w, mknn_iou_c1, width=w, color="#1D4ED8", edgecolor="#1E3A8A", lw=0.65, label="mKNN C1")
     ax.axhline(0.0, color="#334155", lw=0.8)
 
+    max_post_c1 = max(max(cka_iou_c1), max(proc_iou_c1), max(mknn_iou_c1))
     ax.set_xticks(x)
     ax.set_xticklabels(x_labels)
-    ax.set_ylim(-0.10, 1.05)
+    ax.set_ylim(-0.08, 1.08)
     ax.set_ylabel("Spearman $\\rho$ with Otsu Map IoU (66 Pairs)")
     ax.set_xlabel("Transformer Block (Layer Fraction)")
-    ax.set_title("C. Grounding vs. Map IoU: CKA vs. Mutual $k$-NN")
-    ax.legend(loc="upper left", fontsize=7.2, ncol=2)
+    ax.set_title(f"C. Map-IoU Grounding (Post-Mask $\\rho \\leq {max_post_c1:.2f}$: None Robust+Grounded)", fontsize=8.8)
+    ax.legend(loc="upper left", fontsize=6.9, ncol=3)
 
     fig.suptitle(
-        "Artifact-Controlled Inter-Model Similarity on ImageNet-1K (12 Models, 66 Pairs, N = 1,000)",
+        "High-Norm Masked Inter-Model Similarity on ImageNet-1K (12 Models, 66 Pairs, N = 1,000)",
         fontsize=11.5, fontweight="bold", y=1.03,
     )
     save_figure(fig, args.out_dir, "fig1_m4_cka_collapse")

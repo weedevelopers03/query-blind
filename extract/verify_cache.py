@@ -53,7 +53,7 @@ def verify_cache(adapter, model, images: torch.Tensor, shard_dir, n_samples: int
             for field in FIELDS:
                 # cache.py stores fp16; compare like-for-like so this catches real bugs
                 # (corruption, wrong image/layer) and not just expected fp16 rounding
-                live_arr = live[field].half().float().numpy()
+                live_arr = live[field].detach().cpu().half().float().numpy()
                 cached_arr = cached[field][i, li].astype(np.float32)
                 default_count = cached_arr.shape[1] if field in ("k", "v") else (
                     cached_arr.shape[-1] if field == "attn" else cached_arr.shape[0]

@@ -307,6 +307,66 @@ def test_confound_regression_and_cli_smoke(tmp_path: Path):
     assert len(out_j["holm_family"]) == 5
     cr = out_j["confound_regression"]["I2_log_ratio_R_m"]
     assert cr["status"] == "DESCRIPTIVE_ONLY_UNDERPOWERED"
+    assert "git_sha" in out_j
+
+
+def test_audit_regressions_h3_null_m3_string_terciles_h5_direction_and_empty_gt(tmp_path: Path):
+    """Regression checks for audit fixes:
+    1. H3 null split-half cell (CI crossing 0) must NOT falsely reject via sqrt(S) SE deflation.
+    2. H2b M3 leg must accept string terciles ('small','medium','large') and tolerate NaN bss_norm.
+    3. H5 direction guard: 0/11 RALR wins must yield p_raw == 1.0 (not 0.001).
+    4. _resolve_ralr_report_path discovers full-scale CUB-5794 and OpenImages30k report names.
+    5. eval/metrics.maxboxacc_v2 ignores empty-GT images instead of treating NaN as 0.0.
+    """
+    from eval import metrics as EM
+
+    # 1. H3 null cell (mean=-0.04, sd=0.06 -> 95% CI clearly includes 0)
+    rng = np.random.default_rng(7)
+    null_ds = rng.normal(-0.04, 0.06, size=200)
+    null_dc = rng.normal(-0.03, 0.06, size=200)
+    h3_null = C.test_h3_m4_artifact_sensitivity(null_ds, null_dc, tau_c0_c1=0.88, n_boot=2000, seed=0)
+    assert h3_null["p_raw"] > 0.20, f"Null H3 cell falsely rejected: p={h3_null['p_raw']}"
+
+    # 2. H2b M3 string terciles + NaN bss_norm safety
+    n = 60
+    yb = np.array([(i // 2) % 2 for i in range(n)], dtype=np.int64)
+    pb = np.array([i % 2 for i in range(n)], dtype=np.int64)
+    tc_str = np.array([["small", "medium", "large"][i % 3] for i in range(n)])
+    bss_ssl = np.full(n, 0.50, dtype=np.float64)
+    bss_lt = 0.50 + 0.25 * pb
+    bss_lt[0] = np.nan
+    m3_res = C.test_h2b_m3_leg(
+        {"dino_vits16": bss_ssl, "deit3_small_patch16_224": bss_lt},
+        yb, pb, tc_str, n_boot=200, seed=0,
+    )
+    assert np.isfinite(m3_res["p_m3"]) and m3_res["p_m3"] < 0.05
+    assert m3_res["terciles_held"] == 3
+
+    # 3. H5 direction guard (0/11 wins -> p_raw == 1.0, never 0.00098)
+    models_11 = sorted(C.SSL_MODELS | C.LABEL_TEXT_MODELS)
+    b_all_lose = {m: {"delta_box_auc": -0.05, "delta_otsu": -0.05} for m in models_11}
+    h5_lose = C.test_h5_ralr_sign_test({"cub": b_all_lose, "in1k": b_all_lose})
+    assert h5_lose["p_raw"] == 1.0
+    assert h5_lose["benchmarks"]["cub"]["primary_box_auc_excl_mae"]["predicted_direction_ok"] is False
+
+    # 4. RALR report filename discovery
+    d_oi = tmp_path / "oi"
+    d_oi.mkdir()
+    (d_oi / "ralr_openimages30k_report.json").write_text("{}")
+    d_cub = tmp_path / "cub_full"
+    d_cub.mkdir()
+    (d_cub / "ralr_cub_full5794_report.json").write_text("{}")
+    assert stats_cli._resolve_ralr_report_path(str(d_oi)) == d_oi / "ralr_openimages30k_report.json"
+    assert stats_cli._resolve_ralr_report_path(str(d_cub)) == d_cub / "ralr_cub_full5794_report.json"
+
+    # 5. maxboxacc_v2 ignores empty-GT images instead of scoring them as 0.0 misses
+    m = np.zeros((56, 56), dtype=np.float64)
+    m[14:42, 14:42] = 1.0
+    res_1 = EM.maxboxacc_v2([m], [[[14, 14, 42, 42]]], thresholds=(0.5,), deltas=(0.5,))
+    res_2 = EM.maxboxacc_v2([m, m], [[[14, 14, 42, 42]], []], thresholds=(0.5,), deltas=(0.5,))
+    assert abs(res_1["maxboxacc_v2"] - 1.0) < 1e-9
+    assert abs(res_2["maxboxacc_v2"] - 1.0) < 1e-9
+
 
     # Collinearity invariance check on real 12-model registry (patch_size=14 <=> native_res=518):
     # R^2(full) MUST ALWAYS be >= max(R^2(obj_only), R^2(covs_only))!

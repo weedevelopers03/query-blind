@@ -97,9 +97,23 @@ def main() -> None:
     ax.axvline(0.0, color="#0F172A", lw=1.0)
     ax.axvspan(-0.02, 0.02, color="#E2E8F0", alpha=0.45, zorder=0)
 
+    d_deit1k = float(_find_i1(i12["deit3_small_patch16_224"]["i1_results"], 1, "S4")["delta_box_auc"])
+    d_deit21k = float(_find_i1(i12["deit3_small_patch16_224_in21k"]["i1_results"], 1, "S4")["delta_box_auc"])
+    d_clip_avg = 0.5 * (
+        float(_find_i1(i12["openclip_vitb16"]["i1_results"], 1, "S4")["delta_box_auc"])
+        + float(_find_i1(i12["metaclip_vitb16"]["i1_results"], 1, "S4")["delta_box_auc"])
+    )
+    h2_det = stats.get("details", {}).get("H2", {})
+    h2_beta = float(h2_det.get("beta_label_text_vs_ssl", -0.0027))
+    h2_p = float(h2_det.get("p_raw", 0.888))
+
     ax.text(
         0.02, 0.42,
-        "Exploratory (single recipe):\nBoth DeiT-III gain (+0.070, +0.036);\nOpenCLIP/MetaCLIP flat (−0.002)\nH2 OLS fallback (n=11, df=8):\nβ = −0.0027, p = 0.888 (Not supported)",
+        f"Exploratory (single recipe):\n"
+        f"Both DeiT-III gain ({d_deit1k:+.3f}, {d_deit21k:+.3f});\n"
+        f"OpenCLIP/MetaCLIP flat ({d_clip_avg:+.3f})\n"
+        f"H2 OLS fallback (n=11, df=8):\n"
+        f"β = {h2_beta:+.4f}, p = {h2_p:.3f} (Not supported)",
         transform=ax.transAxes, fontsize=7.2, color="#1E293B", va="center",
         bbox=dict(boxstyle="round,pad=0.32", fc="#F8FAFC", ec="#94A3B8", lw=0.9, alpha=0.95),
     )
@@ -108,7 +122,7 @@ def main() -> None:
     ax.set_yticklabels([MODEL_SHORT[m] for m in ZOO12_ORDER], fontsize=8.3)
     ax.invert_yaxis()
     ax.set_xlim(-0.40, 0.145)
-    ax.set_xlabel("$\\Delta$box-AUC under I1 ($L_{\\mathrm{int}} = 1$; Dark = In-Manifold S4, Light = Off-Manifold S1)")
+    ax.set_xlabel("$\\Delta$box-AUC under I1 ($L_{\\mathrm{int}} = 1$; Dark = S4, Light = S1; image-level 95% CI)")
     ax.set_title("A. Intervention I1: In-Manifold S4 vs. Off-Manifold S1 Collapse")
 
     # --- Panel B: I2 Equal-Count Log-Ratio R_m across all 4 (layer x mode) settings ---
@@ -125,7 +139,6 @@ def main() -> None:
 
     # Compute exact permutation p-values for each of the 4 settings (330 exact combos)
     from itertools import combinations
-    rng = np.random.default_rng(0)
 
     x_centers = np.arange(len(settings))
     offsets_x = {"SSL": -0.17, "label": 0.17, "text": 0.17}
@@ -175,11 +188,12 @@ def main() -> None:
             color="#991B1B" if p_exact < 0.05 else "#1E293B",
         )
 
+    neq_vals = [int(_find_i2_contrast(i12[m]["i2_fg_bg_contrasts"], 11, "mean_v")["n_exact_count"]) for m in non_mae]
     ax.set_xticks(x_centers)
     ax.set_xticklabels([s[2] for s in settings], fontsize=8.1)
     ax.set_ylim(0.85, 4.82)
     ax.set_ylabel("Scale-Invariant Log-Ratio $R_m = \\log\\frac{\\overline{1-\\cos}_{\\mathrm{FG}}}{\\overline{1-\\cos}_{\\mathrm{BG\\_eq}}}$")
-    ax.set_title("B. Intervention I2: Equal-Count FG / BG Ratio ($n_{\\mathrm{eq}} = 439\\text{–}465/1000$)")
+    ax.set_title(f"B. Intervention I2: Equal-Count FG / BG Ratio ($n_{{\\mathrm{{eq}}}} = {min(neq_vals)}\\text{{–}}{max(neq_vals)}/1000$, $n=11$)")
 
     handles = [
         Patch(facecolor=FAMILY_COLORS[k], edgecolor="#0F172A", label=FAMILY_LABELS[k])
