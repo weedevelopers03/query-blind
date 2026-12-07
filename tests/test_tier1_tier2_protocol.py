@@ -317,12 +317,13 @@ def test_e2e_i4_stitching_runner_timm_and_openclip(tmp_path: Path):
     out_dir = tmp_path / "out_i4"
     payload = run_i4_main([
         "--train_images_dir", str(img_dir),
-        "--n_train", "10",
+        "--train_split_file", str(gal_split),
+        "--n_train", "8",
         "--val_images_dir", str(img_dir),
         "--imagenet_xml_dir", str(xml_dir),
         "--val_split_file", str(eval_split),
         "--pairs", "dino_vits16:openclip_vitb16",
-        "--layers", "10",
+        "--layers", "7,10",
         "--batch_size", "2",
         "--out_dir", str(out_dir),
         "--smoke_random",

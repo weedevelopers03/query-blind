@@ -23,6 +23,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from typing import Sequence
 
 import numpy as np
 import torch
@@ -68,19 +69,86 @@ def _iter_image_paths(paths: list[Path], transform, batch_size: int):
 
 def _load_unlabelled_train_paths(train_dir: str, split_file: str | None, n_train: int, seed: int = 0) -> list[Path]:
     root = Path(train_dir)
+    exts = (".JPEG", ".jpg", ".jpeg", ".png", ".webp")
     if split_file and Path(split_file).exists():
         lines = [ln.strip() for ln in Path(split_file).read_text(encoding="utf-8").splitlines() if ln.strip()]
-        paths = [root / ln if not Path(ln).is_absolute() else Path(ln) for ln in lines]
+        # Build fast stem index only if any line lacks a direct file match
+        stem_index: dict[str, Path] | None = None
+        paths: list[Path] = []
+        for ln in lines:
+            p = Path(ln) if Path(ln).is_absolute() else (root / ln)
+            if p.is_file():
+                paths.append(p)
+                continue
+            found = None
+            for ext in exts:
+                cand = root / f"{ln}{ext}"
+                if cand.is_file():
+                    found = cand
+                    break
+            if found is None:
+                if stem_index is None:
+                    ext_set = {e.lower() for e in exts}
+                    stem_index = {q.stem: q for q in root.rglob("*") if q.suffix.lower() in ext_set}
+                found = stem_index.get(Path(ln).stem)
+            if found is not None:
+                paths.append(found)
+        if not paths:
+            raise FileNotFoundError(f"No images from split_file={split_file} found under {train_dir}")
         return paths[:n_train]
     # Deterministic sorted scan + seed=0 subsample if no split file provided
-    exts = {".jpg", ".jpeg", ".png", ".webp"}
-    all_imgs = sorted(p for p in root.rglob("*") if p.suffix.lower() in exts)
+    ext_set = {e.lower() for e in exts}
+    all_imgs = sorted(p for p in root.rglob("*") if p.suffix.lower() in ext_set)
     if not all_imgs:
         raise FileNotFoundError(f"No images found under {train_dir}")
     rng = np.random.default_rng(int(seed))
     k = min(int(n_train), len(all_imgs))
     idx = np.sort(rng.choice(len(all_imgs), size=k, replace=False))
     return [all_imgs[int(i)] for i in idx]
+
+
+@torch.no_grad()
+def _forward_collect_block_inputs(
+    adapter, model, x: torch.Tensor, target_blocks: Sequence[int]
+) -> tuple[dict[int, torch.Tensor], dict]:
+    """Single-pass stem + blocks collecting residual stream entering each block in `target_blocks`."""
+    wanted = set(int(b) for b in target_blocks)
+    max_b = max(wanted) if wanted else 0
+    collected: dict[int, torch.Tensor] = {}
+
+    if adapter.family == "timm_vit":
+        layout = adapter.token_layout(model, x)
+        z = model.patch_embed(x)
+        z = model._pos_embed(z)
+        z = model.patch_drop(z)
+        z = model.norm_pre(z)
+        if 0 in wanted:
+            collected[0] = z
+        for b_idx, blk in enumerate(model.blocks[:max_b]):
+            z = blk(z)
+            next_b = b_idx + 1
+            if next_b in wanted:
+                collected[next_b] = z
+        return collected, layout
+
+    if adapter.family == "open_clip_vit":
+        vt = adapter._visual(model)
+        layout = adapter.token_layout(model)
+        z = vt.conv1(x).reshape(x.shape[0], vt.conv1.out_channels, -1).permute(0, 2, 1)
+        cls = vt.class_embedding.to(z.dtype).expand(z.shape[0], 1, -1)
+        z = torch.cat([cls, z], dim=1) + vt.positional_embedding.to(z.dtype)
+        z = vt.patch_dropout(z)
+        z = vt.ln_pre(z)
+        if 0 in wanted:
+            collected[0] = z
+        for b_idx, blk in enumerate(vt.transformer.resblocks[:max_b]):
+            z = blk(z)
+            next_b = b_idx + 1
+            if next_b in wanted:
+                collected[next_b] = z
+        return collected, layout
+
+    raise NotImplementedError(f"_forward_collect_block_inputs not implemented for family={adapter.family!r}")
 
 
 @torch.no_grad()
@@ -138,70 +206,84 @@ def run_stitch_direction(
     target_clean_auc = float(np.nanmean(clean_aucs))
     target_clean_otsu, _ = corloc(clean_boxes, gt_boxes, iou_thresh=0.5)
 
-    # Evaluate each stitch layer l (output of block l == input to block l+1)
-    by_layer = {}
-    layer_fracs = []
-    stitched_aucs = []
+    # Evaluate all stitch layers l in ONE pass over train_paths and ONE pass over val_paths (~6x faster!)
+    valid_layers = [int(l) for l in layers if int(l) + 1 < n_blocks_b]
+    target_blocks = [l + 1 for l in valid_layers]
+    same_model = (src_id == dst_id) and (not src_random_init)
 
-    for l in layers:
-        l_next = int(l) + 1
-        if l_next >= n_blocks_b:
-            continue
+    # 1. Fit closed-form 5-fold CV ridge maps for ALL layers strictly on TRAIN split in one pass
+    fitters: dict[int, StreamingRidgeCVFitter] = {}
+    for start in range(0, len(train_paths), batch_size):
+        chunk = train_paths[start : start + batch_size]
+        imgs_pil = [Image.open(p).convert("RGB") for p in chunk]
+        xa = torch.stack([tf_a(im) for im in imgs_pil], dim=0).to(device)
+        za_dict, layout_a = _forward_collect_block_inputs(adapter_a, model_a, xa, target_blocks)
+        if same_model:
+            zb_dict, layout_b = za_dict, layout_a
+        else:
+            xb = torch.stack([tf_b(im) for im in imgs_pil], dim=0).to(device)
+            zb_dict, layout_b = _forward_collect_block_inputs(adapter_b, model_b, xb, target_blocks)
 
-        # 1. Fit closed-form 5-fold CV ridge map strictly on TRAIN split
-        fitter = None
-        for start in range(0, len(train_paths), batch_size):
-            chunk = train_paths[start : start + batch_size]
-            xa = torch.stack([tf_a(Image.open(p).convert("RGB")) for p in chunk], dim=0).to(device)
-            xb = torch.stack([tf_b(Image.open(p).convert("RGB")) for p in chunk], dim=0).to(device)
-
-            za_out, layout_a = forward_to_block_input(adapter_a, model_a, xa, target_block=l_next)
-            zb_in, layout_b = forward_to_block_input(adapter_b, model_b, xb, target_block=l_next)
-
-            ta = extract_matched_tokens(za_out, layout_a)
-            tb = extract_matched_tokens(zb_in, layout_b)
-            if fitter is None:
-                fitter = StreamingRidgeCVFitter(
+        for l in valid_layers:
+            l_next = l + 1
+            ta = extract_matched_tokens(za_dict[l_next], layout_a)
+            tb = extract_matched_tokens(zb_dict[l_next], layout_b)
+            if l not in fitters:
+                fitters[l] = StreamingRidgeCVFitter(
                     d_in=ta.shape[-1], d_out=tb.shape[-1], n_folds=n_folds, lambda_grid=DEFAULT_RIDGE_GRID, seed=0
                 )
-            fitter.update(ta, tb)
+            fitters[l].update(ta, tb)
 
-        assert fitter is not None
-        stitch_map = fitter.fit()
+    stitch_maps = {l: fitters[l].fit() for l in valid_layers}
 
-        # 2. Evaluate strictly on VAL split (normal stitch + shuffled lower-bound control)
-        aucs_norm, boxes_norm = [], []
-        aucs_shuf, boxes_shuf = [], []
-        for start in range(0, len(val_paths), batch_size):
-            chunk = val_paths[start : start + batch_size]
-            xa = torch.stack([tf_a(Image.open(p).convert("RGB")) for p in chunk], dim=0).to(device)
-            xb = torch.stack([tf_b(Image.open(p).convert("RGB")) for p in chunk], dim=0).to(device)
+    # 2. Evaluate strictly on VAL split (normal stitch + shuffled lower-bound control) in one image pass
+    aucs_norm_by_l: dict[int, list[float]] = {l: [] for l in valid_layers}
+    boxes_norm_by_l: dict[int, list] = {l: [] for l in valid_layers}
+    aucs_shuf_by_l: dict[int, list[float]] = {l: [] for l in valid_layers}
+    boxes_shuf_by_l: dict[int, list] = {l: [] for l in valid_layers}
 
-            za_out, layout_a = forward_to_block_input(adapter_a, model_a, xa, target_block=l_next)
-            zb_in, layout_b = forward_to_block_input(adapter_b, model_b, xb, target_block=l_next)
-            ta = extract_matched_tokens(za_out, layout_a)
-            gh, gw = layout_b["grid"]
+    for start in range(0, len(val_paths), batch_size):
+        chunk = val_paths[start : start + batch_size]
+        imgs_pil = [Image.open(p).convert("RGB") for p in chunk]
+        xa = torch.stack([tf_a(im) for im in imgs_pil], dim=0).to(device)
+        za_dict, layout_a = _forward_collect_block_inputs(adapter_a, model_a, xa, target_blocks)
+        if same_model:
+            zb_dict, layout_b = za_dict, layout_a
+        else:
+            xb = torch.stack([tf_b(im) for im in imgs_pil], dim=0).to(device)
+            zb_dict, layout_b = _forward_collect_block_inputs(adapter_b, model_b, xb, target_blocks)
+        gh, gw = layout_b["grid"]
 
+        for l in valid_layers:
+            l_next = l + 1
+            ta = extract_matched_tokens(za_dict[l_next], layout_a)
+            zb_in = zb_dict[l_next]
+            sm = stitch_maps[l]
             out_n = forward_stitched_tail(
-                adapter_b, model_b, zb_in, layout_b, ta, stitch_map, start_block_b=l_next, control_mode="normal"
+                adapter_b, model_b, zb_in, layout_b, ta, sm, start_block_b=l_next, control_mode="normal"
             )
             out_s = forward_stitched_tail(
-                adapter_b, model_b, zb_in, layout_b, ta, stitch_map, start_block_b=l_next, control_mode="shuffled", seed=start
+                adapter_b, model_b, zb_in, layout_b, ta, sm, start_block_b=l_next, control_mode="shuffled", seed=start
             )
             wn = out_n["last_weighted_map"].cpu().numpy()
             ws = out_s["last_weighted_map"].cpu().numpy()
             for bi in range(wn.shape[0]):
                 mn_up = upsample_map_bilinear(wn[bi].reshape(gh, gw), (res_b, res_b))
                 ms_up = upsample_map_bilinear(ws[bi].reshape(gh, gw), (res_b, res_b))
-                aucs_norm.append(box_auc(mn_up, gt_masks[start + bi]))
-                boxes_norm.append(otsu_box(mn_up)[0])
-                aucs_shuf.append(box_auc(ms_up, gt_masks[start + bi]))
-                boxes_shuf.append(otsu_box(ms_up)[0])
+                aucs_norm_by_l[l].append(box_auc(mn_up, gt_masks[start + bi]))
+                boxes_norm_by_l[l].append(otsu_box(mn_up)[0])
+                aucs_shuf_by_l[l].append(box_auc(ms_up, gt_masks[start + bi]))
+                boxes_shuf_by_l[l].append(otsu_box(ms_up)[0])
 
-        auc_n = float(np.nanmean(aucs_norm))
-        otsu_n, _ = corloc(boxes_norm, gt_boxes, iou_thresh=0.5)
-        auc_s = float(np.nanmean(aucs_shuf))
-        otsu_s, _ = corloc(boxes_shuf, gt_boxes, iou_thresh=0.5)
+    by_layer = {}
+    layer_fracs = []
+    stitched_aucs = []
+    for l in valid_layers:
+        stitch_map = stitch_maps[l]
+        auc_n = float(np.nanmean(aucs_norm_by_l[l]))
+        otsu_n, _ = corloc(boxes_norm_by_l[l], gt_boxes, iou_thresh=0.5)
+        auc_s = float(np.nanmean(aucs_shuf_by_l[l]))
+        otsu_s, _ = corloc(boxes_shuf_by_l[l], gt_boxes, iou_thresh=0.5)
         l_frac = float((l + 1) / n_blocks_b)
 
         layer_fracs.append(l_frac)
