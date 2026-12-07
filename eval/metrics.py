@@ -247,6 +247,92 @@ def corloc(
     return float(np.nanmean(hits)), hits
 
 
+def gt_known_loc(
+    pred_boxes: Sequence[Sequence[float]],
+    gt_boxes_list: Sequence[Sequence[Sequence[float]]],
+    iou_thresh: float = 0.5,
+) -> tuple[float, np.ndarray]:
+    """GT-known Localization (Guide §9.1): fraction of images with IoU >= iou_thresh (class assumed known).
+
+    On single-class localization benchmarks (ImageNet-1K, CUB-200-2011), this equals CorLoc@0.5.
+    """
+    return corloc(pred_boxes, gt_boxes_list, iou_thresh=iou_thresh)
+
+
+def top1_loc(
+    pred_boxes: Sequence[Sequence[float]],
+    gt_boxes_list: Sequence[Sequence[Sequence[float]]],
+    pred_labels: Sequence[int],
+    gt_labels: Sequence[int],
+    iou_thresh: float = 0.5,
+) -> dict:
+    """Top-1 Localization (Guide §9.1): classification correct AND max_g IoU(pred, g) >= iou_thresh.
+
+    Supports both training-free k-NN@20 class predictions (zero learned weights) and
+    isolated native-head / §7.5 linear-probe class predictions.
+    """
+    n = len(pred_boxes)
+    if not (len(gt_boxes_list) == len(pred_labels) == len(gt_labels) == n):
+        raise ValueError("pred_boxes, gt_boxes_list, pred_labels, and gt_labels must have equal length")
+    if n == 0:
+        return {"top1_loc": float("nan"), "top1_cls": float("nan"), "gt_known_loc": float("nan"), "hits": np.array([])}
+
+    loc_hits = np.array(
+        [box_hit(pb, gbs, iou_thresh=iou_thresh) for pb, gbs in zip(pred_boxes, gt_boxes_list)],
+        dtype=np.float64,
+    )
+    cls_hits = np.array(
+        [1.0 if int(p) == int(g) else 0.0 for p, g in zip(pred_labels, gt_labels)],
+        dtype=np.float64,
+    )
+    joint_hits = np.where(np.isfinite(loc_hits), loc_hits * cls_hits, np.nan)
+    return {
+        "top1_loc": float(np.nanmean(joint_hits)),
+        "top1_cls": float(np.mean(cls_hits)),
+        "gt_known_loc": float(np.nanmean(loc_hits)),
+        "hits": joint_hits,
+    }
+
+
+def knn_predict_labels(
+    query_embs: np.ndarray,
+    gallery_embs: np.ndarray,
+    gallery_labels: Sequence[int],
+    *,
+    k: int = 20,
+    temperature: float = 0.07,
+) -> np.ndarray:
+    """Training-free cosine-weighted k-NN classifier (DINO convention, k=20, tau=0.07).
+
+    Enables 100% training-free Top-1 Loc across frozen SSL, supervised, and CLIP backbones
+    using a strictly disjoint gallery split (e.g., imagenet_gallery_5000_seed1.txt).
+    """
+    q = np.asarray(query_embs, dtype=np.float64)
+    g = np.asarray(gallery_embs, dtype=np.float64)
+    gl = np.asarray(gallery_labels, dtype=np.int64)
+    if q.ndim != 2 or g.ndim != 2 or q.shape[1] != g.shape[1]:
+        raise ValueError(f"Embedding shape mismatch: query={q.shape}, gallery={g.shape}")
+    k_eff = min(int(k), g.shape[0])
+    if k_eff <= 0:
+        raise ValueError("Gallery must be non-empty")
+
+    q_norm = q / np.maximum(np.linalg.norm(q, axis=1, keepdims=True), 1e-12)
+    g_norm = g / np.maximum(np.linalg.norm(g, axis=1, keepdims=True), 1e-12)
+    sims = q_norm @ g_norm.T  # (N_q, N_g)
+
+    top_idx = np.argpartition(-sims, k_eff - 1, axis=1)[:, :k_eff]
+    top_sims = np.take_along_axis(sims, top_idx, axis=1)
+    weights = np.exp((top_sims - top_sims.max(axis=1, keepdims=True)) / float(temperature))
+    top_labels = gl[top_idx]
+
+    preds = np.empty(q.shape[0], dtype=np.int64)
+    for i in range(q.shape[0]):
+        uniq, inv = np.unique(top_labels[i], return_inverse=True)
+        scores = np.bincount(inv, weights=weights[i])
+        preds[i] = uniq[int(np.argmax(scores))]
+    return preds
+
+
 def maxboxacc_v2(
     saliency_maps: Sequence[np.ndarray],
     gt_boxes_list: Sequence[Sequence[Sequence[float]]],
