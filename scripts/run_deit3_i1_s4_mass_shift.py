@@ -56,6 +56,16 @@ from scripts.run_pilot_m1_m2 import (
 )
 
 DEFAULT_MODELS = ("deit3_small_patch16_224", "deit3_small_patch16_224_in21k", "dino_vits16")
+EXTENDED_A2_MODELS = (
+    "deit3_small_patch16_224",
+    "deit3_small_patch16_224_in21k",
+    "augreg_vits16_in21k",
+    "augreg_vitb16_in21k",
+    "openai_clip_vitb16",
+    "openclip_vitb16",
+    "metaclip_vitb16",
+    "dino_vits16",
+)
 
 
 def analyze_attention_mass_shift(
@@ -351,16 +361,19 @@ def main(argv=None):
     ap.add_argument("--images_dir", required=True)
     ap.add_argument("--imagenet_xml_dir", required=True)
     ap.add_argument("--split_file", default=str(REPO_ROOT / "configs" / "splits" / "imagenet_pilot_1000_seed0.txt"))
-    ap.add_argument("--models", default=",".join(DEFAULT_MODELS))
+    ap.add_argument("--models", default=",".join(DEFAULT_MODELS), help="Comma-separated model IDs or 'extended_a2'")
     ap.add_argument("--out_dir", default="results/deit3_i1_s4_mass_shift")
     ap.add_argument("--batch_size", type=int, default=32)
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--weights_cache_dir", default=str(Path.home() / ".cache" / "queryblind_weights"))
+    ap.add_argument("--resume", action="store_true", help="Reuse completed per-model JSONs in out_dir/per_model")
     ap.add_argument("--smoke_random", action="store_true")
     args = ap.parse_args(argv)
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    per_model_dir = out_dir / "per_model"
+    per_model_dir.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     samples = load_imagenet_val_pilot_split(
@@ -369,15 +382,27 @@ def main(argv=None):
     )
     if args.limit is not None:
         samples = samples[: args.limit]
-    model_ids = [m.strip() for m in args.models.split(",") if m.strip()]
+    if args.models.strip().lower() == "extended_a2":
+        model_ids = list(EXTENDED_A2_MODELS)
+    else:
+        model_ids = [m.strip() for m in args.models.split(",") if m.strip()]
 
     results = {}
     for mid in model_ids:
+        ckpt_path = per_model_dir / f"{mid}.json"
+        if args.resume and ckpt_path.exists():
+            print(f"[A2] Resuming cached result for {mid}", flush=True)
+            results[mid] = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            continue
         print(f"[A2] Running {mid} on {len(samples)} images (device={device})...", flush=True)
-        results[mid] = run_one_model(
+        res_m = run_one_model(
             mid, samples, device, Path(args.weights_cache_dir),
             batch_size=args.batch_size, smoke_random=args.smoke_random,
         )
+        results[mid] = res_m
+        tmp_c = ckpt_path.with_suffix(".json.tmp")
+        tmp_c.write_text(json.dumps(res_m, indent=2), encoding="utf-8")
+        tmp_c.replace(ckpt_path)
 
     payload = {
         "git_sha": _git_sha(),
