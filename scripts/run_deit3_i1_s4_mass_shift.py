@@ -225,8 +225,8 @@ def run_one_model(
     adapter, model, mean, std, target_size = load_pilot_model(
         model_id, device, weights_cache, smoke_random=smoke_random,
     )
-    if adapter.family != "timm_vit":
-        raise ValueError(f"Expected timm_vit for {model_id}, got {adapter.family}")
+    if adapter.family not in ("timm_vit", "open_clip_vit"):
+        raise ValueError(f"Expected timm_vit or open_clip_vit for {model_id}, got {adapter.family}")
 
     tf = build_image_transform(target_size, mean, std)
     n_img = len(samples)
@@ -236,7 +236,8 @@ def run_one_model(
     gt_pixel_masks = []
     fg_patch_list = []
     dummy_x = torch.zeros((1, 3, target_size, target_size), device=device)
-    grid = tuple(adapter.token_layout(model, dummy_x)["grid"])
+    init_layout = adapter.token_layout(model, dummy_x) if adapter.family == "timm_vit" else adapter.token_layout(model)
+    grid = tuple(init_layout["grid"])
     imgs_tensor = []
     for s in samples:
         with Image.open(s.image_path) as im:
@@ -255,25 +256,49 @@ def run_one_model(
 
     for start in range(0, n_img, batch_size):
         xb = x_all[start : start + batch_size].to(device)
-        layout = adapter.token_layout(model, xb)
-        cls_idx = layout["cls_idx"]
-        patch_idx = layout["patch_idx"]
-        grid = layout["grid"]
+        if adapter.family == "timm_vit":
+            layout = adapter.token_layout(model, xb)
+            cls_idx = layout["cls_idx"]
+            patch_idx = layout["patch_idx"]
+            grid = layout["grid"]
+            z = model.patch_embed(xb)
+            z = model._pos_embed(z)
+            z = model.patch_drop(z)
+            z = model.norm_pre(z)
+            blocks = model.blocks[: last_l + 1]
+        else:
+            vt = adapter._visual(model)
+            layout = adapter.token_layout(model)
+            cls_idx = layout["cls_idx"]
+            patch_idx = layout["patch_idx"]
+            grid = layout["grid"]
+            z = vt.conv1(xb).reshape(xb.shape[0], vt.conv1.out_channels, -1).permute(0, 2, 1)
+            cls_tok = vt.class_embedding.to(z.dtype).expand(z.shape[0], 1, -1)
+            z = torch.cat([cls_tok, z], dim=1) + vt.positional_embedding.to(z.dtype)
+            z = vt.patch_dropout(z)
+            z = vt.ln_pre(z)
+            blocks = vt.transformer.resblocks[: last_l + 1]
 
-        z = model.patch_embed(xb)
-        z = model._pos_embed(z)
-        z = model.patch_drop(z)
-        z = model.norm_pre(z)
-        for l, blk in enumerate(model.blocks[: last_l + 1]):
+        for l, blk in enumerate(blocks):
             z_in = z
             z_out = blk(z_in)
             if l == last_l:
                 a = blk.attn
                 B, T, _ = z_in.shape
-                qkv = a.qkv(blk.norm1(z_in)).reshape(B, T, 3, a.num_heads, a.head_dim).permute(2, 0, 3, 1, 4)
-                q, k, v = qkv.unbind(0)
-                q, k = a.q_norm(q), a.k_norm(k)
-                scale = float(a.scale)
+                if adapter.family == "timm_vit":
+                    qkv = a.qkv(blk.norm1(z_in)).reshape(B, T, 3, a.num_heads, a.head_dim).permute(2, 0, 3, 1, 4)
+                    q, k, v = qkv.unbind(0)
+                    q, k = a.q_norm(q), a.k_norm(k)
+                    scale = float(a.scale)
+                else:
+                    H, d = a.num_heads, a.head_dim
+                    zn = blk.ln_1(z_in)
+                    Wq, Wk, Wv = a.in_proj_weight.chunk(3, dim=0)
+                    bq, bk, bv = a.in_proj_bias.chunk(3, dim=0)
+                    q = (zn @ Wq.T + bq).reshape(B, T, H, d).transpose(1, 2)
+                    k = (zn @ Wk.T + bk).reshape(B, T, H, d).transpose(1, 2)
+                    v = (zn @ Wv.T + bv).reshape(B, T, H, d).transpose(1, 2)
+                    scale = float(d ** -0.5)
                 attn_row = attn_probs(q[:, :, cls_idx : cls_idx + 1], k, scale).squeeze(2)  # (B, H, T)
                 W_O, _, gamma = get_output_proj_and_layerscale(adapter, model, l)
                 w_h = compute_head_weights(attn_row, v, W_O, gamma=gamma)  # (B, H)
