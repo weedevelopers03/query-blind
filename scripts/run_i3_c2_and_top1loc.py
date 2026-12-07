@@ -55,6 +55,7 @@ from measures.similarity import (
     kendall_tau_b_matrices,
     mutual_knn_matrix,
     procrustes_matrix,
+    r3_pairwise_matrices,
     sample_r3_patch_indices,
 )
 from scripts.run_pilot_interventions_i1_i2 import _imagenet_synset_to_idx, _parse_ilsvrc_xml_synset
@@ -190,7 +191,7 @@ def _eval_split(
         for i in range(len(samples)):
             m_up = upsample_map_bilinear(wmaps[i].reshape(gh, gw), (target_size, target_size))
             aucs.append(box_auc(m_up, gt_masks_list[i]))
-            pbox, _ = otsu_box(m_up)
+            pbox, _, _ = otsu_box(m_up)
             pred_boxes.append(pbox)
 
     mean_auc = float(np.nanmean(aucs)) if aucs else float("nan")
@@ -387,23 +388,31 @@ def compute_c2_similarity_summary(model_ids: list[str], summaries: dict, feat_di
     out = {}
     for pos in range(4):
         r2_c0_map, r2_c2_map = {}, {}
-        r3_c0_map, r3_c2_map = {}, {}
+        r3_c0_map, r3_c0_out_map = {}, {}
+        r3_c2_map, r3_c2_out_map = {}, {}
         for mid in model_ids:
             npz = np.load(feat_dir / f"{mid}.npz")
-            layers = sorted({int(k.split("_")[0][1:]) for k in npz.files if k.endswith("_r2_c0")})
+            layers = sorted({
+                int(k.split("_")[1][1:])
+                for k in npz.files
+                if k.startswith("c0_l") and k.endswith("_r2_c0")
+            })
             if pos >= len(layers):
                 continue
             l = layers[pos]
             verified = bool(summaries[mid]["verification_gate"]["i3_verified"])
             r2_c0_map[mid] = npz[f"c0_l{l}_r2_c0"].astype(np.float32)
             r3_c0_map[mid] = npz[f"c0_l{l}_r3"].astype(np.float32)
-            # Guide §6 fallback: use C2 if verified, else C1 (OUT-masked)
+            r3_c0_out_map[mid] = npz[f"c0_l{l}_r3_out"].astype(bool)
+            # Guide §6 fallback: use C2 if verified (all patches kept), else C1 (OUT-masked)
             if verified:
                 r2_c2_map[mid] = npz[f"c2_l{l}_r2_c0"].astype(np.float32)
                 r3_c2_map[mid] = npz[f"c2_l{l}_r3"].astype(np.float32)
+                r3_c2_out_map[mid] = np.zeros_like(r3_c0_out_map[mid], dtype=bool)
             else:
                 r2_c2_map[mid] = npz[f"c0_l{l}_r2_c1"].astype(np.float32)
                 r3_c2_map[mid] = npz[f"c0_l{l}_r3"].astype(np.float32)
+                r3_c2_out_map[mid] = r3_c0_out_map[mid]
 
         mids = list(r2_c0_map.keys())
         if len(mids) < 3:
@@ -412,26 +421,35 @@ def compute_c2_similarity_summary(model_ids: list[str], summaries: dict, feat_di
         cka_r2_c2 = debiased_cka_matrix(r2_c2_map, mids, device=device)
         tau_r2_cka, p_r2_cka = kendall_tau_b_matrices(cka_r2_c0, cka_r2_c2)
 
-        proc_r2_c0, _ = procrustes_matrix(r2_c0_map, mids)
-        proc_r2_c2, _ = procrustes_matrix(r2_c2_map, mids)
+        proc_r2_c0, _ = procrustes_matrix(r2_c0_map, mids, device=device)
+        proc_r2_c2, _ = procrustes_matrix(r2_c2_map, mids, device=device)
         tau_r2_proc, _ = kendall_tau_b_matrices(proc_r2_c0, proc_r2_c2)
 
-        mknn_r2_c0 = mutual_knn_matrix(r2_c0_map, mids)
-        mknn_r2_c2 = mutual_knn_matrix(r2_c2_map, mids)
+        mknn_r2_c0 = mutual_knn_matrix(r2_c0_map, mids, device=device)
+        mknn_r2_c2 = mutual_knn_matrix(r2_c2_map, mids, device=device)
         tau_r2_mknn, _ = kendall_tau_b_matrices(mknn_r2_c0, mknn_r2_c2)
 
-        cka_r3_c0 = debiased_cka_matrix(r3_c0_map, mids, device=device)
-        cka_r3_c2 = debiased_cka_matrix(r3_c2_map, mids, device=device)
-        tau_r3_cka, p_r3_cka = kendall_tau_b_matrices(cka_r3_c0, cka_r3_c2)
+        r3_c0_res = r3_pairwise_matrices(
+            r3_c0_map, r3_c0_out_map, mids, condition="C0", device=device, metrics=("cka", "procrustes", "mknn")
+        )
+        r3_c2_res = r3_pairwise_matrices(
+            r3_c2_map, r3_c2_out_map, mids, condition="C1", device=device, metrics=("cka", "procrustes", "mknn")
+        )
+        tau_r3_cka, p_r3_cka = kendall_tau_b_matrices(r3_c0_res["cka"], r3_c2_res["cka"])
+        tau_r3_proc, _ = kendall_tau_b_matrices(r3_c0_res["procrustes"], r3_c2_res["procrustes"])
+        tau_r3_mknn, _ = kendall_tau_b_matrices(r3_c0_res["mknn"], r3_c2_res["mknn"])
 
         out[f"last_third_pos_{pos}"] = {
             "n_models": len(mids),
+            "n_i3_verified": int(sum(1 for m in mids if summaries[m]["verification_gate"]["i3_verified"])),
             "r2_cka_tau_c0_c2": float(tau_r2_cka),
             "r2_cka_p": float(p_r2_cka),
             "r2_procrustes_tau_c0_c2": float(tau_r2_proc),
             "r2_mknn_tau_c0_c2": float(tau_r2_mknn),
             "r3_cka_tau_c0_c2": float(tau_r3_cka),
             "r3_cka_p": float(p_r3_cka),
+            "r3_procrustes_tau_c0_c2": float(tau_r3_proc),
+            "r3_mknn_tau_c0_c2": float(tau_r3_mknn),
         }
     return out
 

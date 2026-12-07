@@ -257,3 +257,83 @@ def test_voc12_coco20k_loaders_and_immutable_10k_split(tmp_path: Path):
     r2 = freeze_deterministic_split(img_dir, split_f, n_images=8, seed=99)
     assert r2["status"] == "existing_preserved"
     assert r2["sha256"] == r1["sha256"]
+
+
+def _make_fake_in1k_dataset(tmp_path: Path, n_eval: int = 4, n_gal: int = 8):
+    img_dir = tmp_path / "val"
+    xml_dir = tmp_path / "val_xml"
+    img_dir.mkdir()
+    xml_dir.mkdir()
+    eval_stems, gal_stems = [], []
+    rng = np.random.default_rng(0)
+    for i in range(n_eval + n_gal):
+        stem = f"ILSVRC2012_val_{i + 1:08d}"
+        arr = rng.integers(0, 255, size=(64, 64, 3), dtype=np.uint8)
+        Image.fromarray(arr).save(img_dir / f"{stem}.JPEG")
+        syn = "n01440764" if (i % 2 == 0) else "n01443537"
+        (xml_dir / f"{stem}.xml").write_text(
+            f"<annotation><size><width>64</width><height>64</height></size>"
+            f"<object><name>{syn}</name><bndbox><xmin>10</xmin><ymin>10</ymin><xmax>48</xmax><ymax>48</ymax></bndbox></object>"
+            f"</annotation>"
+        )
+        if i < n_eval:
+            eval_stems.append(stem)
+        else:
+            gal_stems.append(stem)
+    eval_split = tmp_path / "eval_split.txt"
+    gal_split = tmp_path / "gal_split.txt"
+    eval_split.write_text("\n".join(eval_stems) + "\n")
+    gal_split.write_text("\n".join(gal_stems) + "\n")
+    return img_dir, xml_dir, eval_split, gal_split
+
+
+def test_e2e_i3_c2_runner_timm_and_openclip(tmp_path: Path):
+    from scripts.run_i3_c2_and_top1loc import main as run_i3_main
+
+    img_dir, xml_dir, eval_split, gal_split = _make_fake_in1k_dataset(tmp_path, n_eval=4, n_gal=8)
+    out_dir = tmp_path / "out_i3"
+    payload = run_i3_main([
+        "--images_dir", str(img_dir),
+        "--imagenet_xml_dir", str(xml_dir),
+        "--eval_split_file", str(eval_split),
+        "--gallery_split_file", str(gal_split),
+        "--n_cal", "4",
+        "--models", "dino_vits16,deit3_small_patch16_224,openclip_vitb16",
+        "--batch_size", "2",
+        "--out_dir", str(out_dir),
+        "--smoke_random",
+    ])
+    assert set(payload["models"].keys()) == {"dino_vits16", "deit3_small_patch16_224", "openclip_vitb16"}
+    assert "last_third_pos_0" in payload["c2_similarity"]
+    assert np.isfinite(payload["models"]["dino_vits16"]["baseline"]["box_auc"])
+    assert np.isfinite(payload["models"]["openclip_vitb16"]["baseline"]["knn20_top1_loc_otsu"])
+    assert (out_dir / "i3_c2_top1loc_report.json").is_file()
+
+
+def test_e2e_i4_stitching_runner_timm_and_openclip(tmp_path: Path):
+    from scripts.run_i4_stitching import main as run_i4_main
+
+    img_dir, xml_dir, eval_split, gal_split = _make_fake_in1k_dataset(tmp_path, n_eval=4, n_gal=10)
+    out_dir = tmp_path / "out_i4"
+    payload = run_i4_main([
+        "--train_images_dir", str(img_dir),
+        "--n_train", "10",
+        "--val_images_dir", str(img_dir),
+        "--imagenet_xml_dir", str(xml_dir),
+        "--val_split_file", str(eval_split),
+        "--pairs", "dino_vits16:openclip_vitb16",
+        "--layers", "10",
+        "--batch_size", "2",
+        "--out_dir", str(out_dir),
+        "--smoke_random",
+    ])
+    expected = {
+        "dino_vits16__to__openclip_vitb16",
+        "openclip_vitb16__to__dino_vits16",
+        "identity__dino_vits16",
+        "identity__openclip_vitb16",
+        "randinit__dino_vits16__to__openclip_vitb16",
+    }
+    assert set(payload["runs"].keys()) == expected
+    assert np.isfinite(payload["runs"]["dino_vits16__to__openclip_vitb16"]["by_layer"]["l10"]["stitched_box_auc"])
+    assert (out_dir / "i4_stitching_report.json").is_file()

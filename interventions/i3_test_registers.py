@@ -254,9 +254,19 @@ def identify_outlier_neurons(
                     total_out_ref += int(n_out.sum())
         elif adapter.family == "open_clip_vit":
             vt = adapter._visual(model)
+            B_cur, T_cur, _ = z.shape
             for l, blk in enumerate(vt.transformer.resblocks):
-                # Standard resblock attention (batch_first in open_clip ViT when used with adapter)
-                attn_out = blk.attention(q_x=blk.ln_1(z))
+                a = blk.attn
+                H, d = a.num_heads, a.head_dim
+                zn = blk.ln_1(z)
+                Wq, Wk, Wv = a.in_proj_weight.chunk(3, dim=0)
+                bq, bk, bv = a.in_proj_bias.chunk(3, dim=0)
+                q = (zn @ Wq.T + bq).reshape(B_cur, T_cur, H, d).transpose(1, 2)
+                k = (zn @ Wk.T + bk).reshape(B_cur, T_cur, H, d).transpose(1, 2)
+                v = (zn @ Wv.T + bv).reshape(B_cur, T_cur, H, d).transpose(1, 2)
+                attn = attn_probs(q, k, float(d ** -0.5))
+                out_all = torch.matmul(attn, v.float()).to(v.dtype)
+                attn_out = a.out_proj(out_all.transpose(1, 2).reshape(B_cur, T_cur, H * d))
                 ls_1 = getattr(blk, "ls_1", None)
                 if ls_1 is not None:
                     attn_out = ls_1(attn_out)
