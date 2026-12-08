@@ -90,7 +90,7 @@ def build_query_set_64(
         raise ValueError(f"Image has only N={N} patches; need at least {N_SAME_IMG_PATCH} for |Q|=64.")
     p_idx = rng.choice(N, size=N_SAME_IMG_PATCH, replace=False)
 
-    others = np.delete(np.arange(I), image_idx)
+    others = np.delete(np.arange(I), image_idx) if (0 <= int(image_idx) < I) else np.arange(I)
     replace_other = len(others) < N_OTHER_IMG_GLOBAL
     if replace_other:
         warnings.warn(f"Only {len(others)} other images in pool (< {N_OTHER_IMG_GLOBAL}); sampling with replacement.")

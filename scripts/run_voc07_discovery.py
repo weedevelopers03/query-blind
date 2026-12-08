@@ -301,23 +301,37 @@ def run_track1_native_res(
 
 
 # --------------------------------------------------------------------------- Track 2: Matched 14x14 Audit Grid
-def _prepare_voc_grid14_gt(items: list[dict], target_size: int) -> tuple[np.ndarray, list[list[tuple[float, float, float, float]]]]:
-    """Transform all VOC07 GT boxes via identical Resize(target_size) + CenterCrop(target_size)."""
-    masks = np.zeros((len(items), target_size, target_size), dtype=bool)
+def _prepare_voc_grid14_gt(items: list[dict], target_size: int) -> list[list[tuple[float, float, float, float]]]:
+    """Transform all VOC/COCO GT boxes via identical Resize(target_size) + CenterCrop(target_size).
+
+    Returns only the lightweight list of transformed boxes (<5 MB even for 20k images) so we never
+    hold a multi-hundred-MB (N, H, W) mask array in RAM; per-batch masks are rasterized on-the-fly.
+    """
     boxes_list: list[list[tuple[float, float, float, float]]] = []
-    for i, it in enumerate(items):
+    for it in items:
         with Image.open(it["image_path"]) as im:
             orig_w, orig_h = im.size
         t_boxes = []
-        union_m = np.zeros((target_size, target_size), dtype=np.uint8)
         for b in it["gt_boxes"]:
             tb = transform_box_resize_center_crop(b, orig_w, orig_h, target_size)
             if tb[2] > tb[0] and tb[3] > tb[1]:
                 t_boxes.append(tb)
-                union_m |= box_to_pixel_mask(tb, target_size)
-        masks[i] = union_m.astype(bool)
         boxes_list.append(t_boxes)
-    return masks, boxes_list
+    return boxes_list
+
+
+def _rasterize_batch_gt_masks(
+    gt_boxes_batch: list[list[tuple[float, float, float, float]]],
+    target_size: int,
+) -> np.ndarray:
+    """Rasterize union binary GT masks (B, target_size, target_size) bool for one small batch."""
+    masks = np.zeros((len(gt_boxes_batch), target_size, target_size), dtype=bool)
+    for bi, t_boxes in enumerate(gt_boxes_batch):
+        union_m = np.zeros((target_size, target_size), dtype=np.uint8)
+        for tb in t_boxes:
+            union_m |= box_to_pixel_mask(tb, target_size)
+        masks[bi] = union_m.astype(bool)
+    return masks
 
 
 @torch.no_grad()
@@ -345,12 +359,13 @@ def run_track2_grid14(
 
     if target_size not in gt_cache:
         gt_cache[target_size] = _prepare_voc_grid14_gt(items, target_size)
-    gt_masks_np, gt_boxes_list = gt_cache[target_size]
+    gt_boxes_list = gt_cache[target_size]
 
     # Deterministic X_cal (1,000 unlabelled images, seed=0) vs strictly disjoint held-out split
     rng_cal = np.random.default_rng(int(seed))
     cal_k = min(int(cal_n), n_img)
     cal_idx = np.sort(rng_cal.choice(n_img, size=cal_k, replace=False))
+    cal_pos_map = {int(gi): pos for pos, gi in enumerate(cal_idx)}
     cal_mask_bool = np.zeros(n_img, dtype=bool)
     cal_mask_bool[cal_idx] = True
     heldout_idx = np.where(~cal_mask_bool)[0]
@@ -358,9 +373,9 @@ def run_track2_grid14(
     layers = last_third_blocks(adapter.n_blocks(model))
     last_l = layers[-1]
 
-    # Pass 1: Unlabelled calibration on X_cal (zero GT boxes used!)
+    # Pass 1: Unlabelled calibration on X_cal (zero GT boxes used; fp16 patch buffers keep RAM < 2 GB)
     t_cal = time.perf_counter()
-    cal_buf = {l: {k: [] for k in ("q_g", "k_patch", "q_patches", "cls_attn_patch", "head_weights")} for l in layers}
+    cal_buf = {l: {k: [] for k in ("q_g", "k_patch", "q_patches", "head_weights")} for l in layers}
     scales, grids = {}, {}
     for st in range(0, len(cal_idx), batch_size):
         batch_ids = cal_idx[st : st + batch_size]
@@ -368,18 +383,21 @@ def run_track2_grid14(
         ex = extract_batch_ralr(adapter, model, xb, layers)
         for l in layers:
             for k in cal_buf[l]:
-                cal_buf[l][k].append(ex[l][k])
+                t_val = ex[l][k]
+                cal_buf[l][k].append(t_val.half() if k in ("k_patch", "q_patches") else t_val)
             scales[l] = ex[l]["scale"]
             grids[l] = ex[l]["grid"]
 
     layer_stats = {}
+    qg_cal_by_l = {}
     dummy_masks = np.ones((len(cal_idx), target_size, target_size), dtype=np.uint8)
     dummy_masks[:, 0, 0] = 0
     for l in layers:
-        qg = torch.cat(cal_buf[l]["q_g"], 0).numpy()
-        kp = torch.cat(cal_buf[l]["k_patch"], 0).numpy()
-        qp = torch.cat(cal_buf[l]["q_patches"], 0).numpy()
-        wh = torch.cat(cal_buf[l]["head_weights"], 0).numpy()
+        qg = torch.cat(cal_buf[l].pop("q_g"), 0).float().numpy()
+        kp = torch.cat(cal_buf[l].pop("k_patch"), 0).float().numpy()
+        qp = torch.cat(cal_buf[l].pop("q_patches"), 0).float().numpy()
+        wh = torch.cat(cal_buf[l].pop("head_weights"), 0).float().numpy()
+        qg_cal_by_l[l] = qg
         pca = qii.fit_query_pca(qg, k=min(qii.DEFAULT_PCA_K, qg.shape[-1], max(1, len(cal_idx) - 1)))
         sc = score_layer_gpu(
             qg, kp, qp, wh, dummy_masks, scales[l], grids[l], pca,
@@ -390,133 +408,119 @@ def run_track2_grid14(
             "qii_s4": float(np.nanmean(sc["qii_weighted_by_s"]["S4"])),
             "entropy": float(np.nanmean(sc["ent_weighted"])),
         }
-    del cal_buf
+        del kp, qp, wh, sc
+        gc.collect()
+    del cal_buf, dummy_masks
+    gc.collect()
     cal_sel = R.select_layer_and_branch(layer_stats, tau_q=tau_q)
     l_star = int(cal_sel["l_star"])
     branch = str(cal_sel["branch"])
+    qg_cal_lstar = qg_cal_by_l[l_star]  # (cal_k, H, d_h) ~3 MB: unlabelled calibration query pool
+    del qg_cal_by_l
+    gc.collect()
     cal_sec = time.perf_counter() - t_cal
     print(f"  [{model_id} grid14] calibrated on {len(cal_idx)} unlabelled imgs in {cal_sec:.1f}s -> l*={l_star}, branch={branch}", flush=True)
 
-    # Pass 2: Extract {l_star, last_l} across all n_img images (minimal keys for last_l to keep RAM low)
+    # Pass 2: Streaming batch-by-batch extraction + scoring (<100 MB RAM regardless of dataset size!)
     extract_layers = sorted({l_star, last_l})
     gh, gw = grids[l_star]
-    t_ext = time.perf_counter()
-    keys_for_layer = {
-        l_star: ("q_g", "k_patch", "q_patches", "cls_attn_patch", "head_weights", "patch_norms"),
-    }
-    if last_l != l_star:
-        keys_for_layer[last_l] = ("k_patch", "cls_attn_patch")
-    buf = {l: {k: [] for k in keys_for_layer[l]} for l in extract_layers}
-    for st in range(0, n_img, batch_size):
-        en = min(n_img, st + batch_size)
-        xb = torch.stack([tf(Image.open(items[i]["image_path"]).convert("RGB")) for i in range(st, en)], dim=0).to(device)
-        ex = extract_batch_ralr(adapter, model, xb, extract_layers)
-        for l in extract_layers:
-            for k in buf[l]:
-                t_val = ex[l][k]
-                buf[l][k].append(t_val.half() if k in ("k_patch", "q_patches") else t_val)
-    extract_sec = time.perf_counter() - t_ext
-
-    # Pop each list as it is concatenated to avoid holding two copies in RAM simultaneously
-    qg_ls = torch.cat(buf[l_star].pop("q_g"), 0).float()
-    kp_ls = torch.cat(buf[l_star].pop("k_patch"), 0)      # fp16 on CPU
-    qp_ls = torch.cat(buf[l_star].pop("q_patches"), 0)
-    wh_ls = torch.cat(buf[l_star].pop("head_weights"), 0).float()
-    ca_ls = torch.cat(buf[l_star].pop("cls_attn_patch"), 0).float()
-    pn_ls = torch.cat(buf[l_star].pop("patch_norms"), 0).float()
-    if last_l == l_star:
-        ca_last = ca_ls
-        kp_last = kp_ls
-    else:
-        ca_last = torch.cat(buf[last_l].pop("cls_attn_patch"), 0).float()
-        kp_last = torch.cat(buf[last_l].pop("k_patch"), 0)
-    del buf
-    gc.collect()
-
-    # M2 key-effect maps beta_i(l*, h) in low-RAM GPU chunks
-    qg_np = qg_ls.numpy()
-    I_n, H_n, N_p, d_h = kp_ls.shape
-    betas_ls = torch.empty((I_n, H_n, N_p), dtype=torch.float32)
-    beta_chunk = 128
-    for s in range(0, I_n, beta_chunk):
-        e = min(I_n, s + beta_chunk)
-        qp_c = qp_ls[s:e].float().numpy()
-        Q_c = np.empty((e - s, H_n, keydom.NUM_QUERIES, d_h), dtype=np.float32)
-        for bi, gi in enumerate(range(s, e)):
-            Q_c[bi] = keydom.build_query_set_64(qg_np[gi], qp_c[bi], qg_np, image_idx=gi, seed=seed + gi)
-        Qt = torch.as_tensor(Q_c, dtype=torch.float32, device=device)
-        Kt = kp_ls[s:e].to(device=device, dtype=torch.float32)
-        logits = (torch.einsum("bhqd,bhnd->bhqn", Qt, Kt) * float(scales[l_star])).to(torch.float64)
-        mu = logits.mean(dim=(-2, -1), keepdim=True)
-        betas_ls[s:e] = (logits.mean(dim=-2, keepdim=True) - mu).squeeze(-2).float().cpu()
-    del qp_ls, qg_ls, qg_np
-    gc.collect()
-
-    # Exact binary LOST & TokenCut boxes on 14x14 (at both last_l and l_star) + continuous TokenCut map at l_star
-    bin_hits = {m: np.full(n_img, np.nan, dtype=np.float64) for m in BINARY_METHODS_GRID14}
-    bin_ious = {m: np.full(n_img, np.nan, dtype=np.float64) for m in BINARY_METHODS_GRID14}
-    tc_lstar_cont = torch.empty((n_img, N_p), dtype=torch.float32)
     orig_hw_14 = (target_size, target_size)
 
-    for i in range(n_img):
-        gt_b = gt_boxes_list[i]
-        k_ls_i = kp_ls[i].float().transpose(0, 1).reshape(N_p, H_n * d_h).numpy()
-        l_ls = D.lost_box_from_keys(k_ls_i, (gh, gw), patch_size, orig_hw_14)
-        t_ls = D.tokencut_box_from_keys(k_ls_i, (gh, gw), patch_size, orig_hw_14, device=device)
-        tc_lstar_cont[i] = torch.from_numpy(t_ls["eigvec"].astype(np.float32))
-
-        if gt_b:
-            iou_lls = M.max_iou_any_box(l_ls["box_xyxy"], gt_b)
-            bin_ious["lost_l_star_box"][i] = iou_lls
-            bin_hits["lost_l_star_box"][i] = 1.0 if iou_lls >= 0.5 else 0.0
-            iou_tls = M.max_iou_any_box(t_ls["box_xyxy"], gt_b)
-            bin_ious["tokencut_l_star_box"][i] = iou_tls
-            bin_hits["tokencut_l_star_box"][i] = 1.0 if iou_tls >= 0.5 else 0.0
-
-        if last_l == l_star:
-            bin_ious["lost_last_box"][i] = bin_ious["lost_l_star_box"][i]
-            bin_hits["lost_last_box"][i] = bin_hits["lost_l_star_box"][i]
-            bin_ious["tokencut_last_box"][i] = bin_ious["tokencut_l_star_box"][i]
-            bin_hits["tokencut_last_box"][i] = bin_hits["tokencut_l_star_box"][i]
-        else:
-            k_last_i = kp_last[i].float().transpose(0, 1).reshape(N_p, H_n * d_h).numpy()
-            l_la = D.lost_box_from_keys(k_last_i, (gh, gw), patch_size, orig_hw_14)
-            t_la = D.tokencut_box_from_keys(k_last_i, (gh, gw), patch_size, orig_hw_14, device=device)
-            if gt_b:
-                iou_lla = M.max_iou_any_box(l_la["box_xyxy"], gt_b)
-                bin_ious["lost_last_box"][i] = iou_lla
-                bin_hits["lost_last_box"][i] = 1.0 if iou_lla >= 0.5 else 0.0
-                iou_tla = M.max_iou_any_box(t_la["box_xyxy"], gt_b)
-                bin_ious["tokencut_last_box"][i] = iou_tla
-                bin_hits["tokencut_last_box"][i] = 1.0 if iou_tla >= 0.5 else 0.0
-
-    # Score all continuous saliency + Otsu methods in fast GPU batches
+    bin_hits = {m: np.full(n_img, np.nan, dtype=np.float64) for m in BINARY_METHODS_GRID14}
+    bin_ious = {m: np.full(n_img, np.nan, dtype=np.float64) for m in BINARY_METHODS_GRID14}
     per_img_auc = {m: np.full(n_img, np.nan, dtype=np.float64) for m in CONT_METHODS_VOC}
     per_img_pt = {m: np.full(n_img, np.nan, dtype=np.float64) for m in CONT_METHODS_VOC}
     per_img_otsu_hit = {m: np.full(n_img, np.nan, dtype=np.float64) for m in CONT_METHODS_VOC}
     per_img_otsu_fg = {m: np.full(n_img, np.nan, dtype=np.float64) for m in CONT_METHODS_VOC}
 
-    score_bs = 128
-    for st in range(0, n_img, score_bs):
-        en = min(n_img, st + score_bs)
-        gt_b = torch.from_numpy(gt_masks_np[st:en]).to(device)
+    t_ext = time.perf_counter()
+    extract_sec_acc = 0.0
+    for st in range(0, n_img, batch_size):
+        en = min(n_img, st + batch_size)
+        B_cur = en - st
 
-        m_last = ca_last[st:en].mean(dim=1).to(device)
-        m_ls = ca_ls[st:en].mean(dim=1).to(device)
-        m_lsw = (ca_ls[st:en] * wh_ls[st:en].unsqueeze(-1)).sum(dim=1).to(device)
+        t_f0 = time.perf_counter()
+        xb = torch.stack([tf(Image.open(items[i]["image_path"]).convert("RGB")) for i in range(st, en)], dim=0).to(device)
+        ex = extract_batch_ralr(adapter, model, xb, extract_layers)
+        extract_sec_acc += time.perf_counter() - t_f0
+
+        qg_b = ex[l_star]["q_g"].float()                 # (B, H, d_h) CPU
+        kp_b = ex[l_star]["k_patch"].float()             # (B, H, N, d_h) CPU
+        qp_b = ex[l_star]["q_patches"].float()           # (B, H, N, d_h) CPU
+        wh_b = ex[l_star]["head_weights"].float()        # (B, H) CPU
+        ca_ls_b = ex[l_star]["cls_attn_patch"].float()   # (B, H, N) CPU
+        pn_b = ex[l_star]["patch_norms"].float()         # (B, N) CPU
+        ca_last_b = ca_ls_b if last_l == l_star else ex[last_l]["cls_attn_patch"].float()
+        kp_last_b = kp_b if last_l == l_star else ex[last_l]["k_patch"].float()
+        _, H_n, N_p, d_h = kp_b.shape
+
+        # Binary LOST & TokenCut boxes (at l_star and last_l) + continuous TokenCut map at l_star
+        tc_cont_b = torch.empty((B_cur, N_p), dtype=torch.float32)
+        for bi in range(B_cur):
+            gi = st + bi
+            gt_b_boxes = gt_boxes_list[gi]
+            k_ls_i = kp_b[bi].transpose(0, 1).reshape(N_p, H_n * d_h).numpy()
+            l_ls = D.lost_box_from_keys(k_ls_i, (gh, gw), patch_size, orig_hw_14)
+            t_ls = D.tokencut_box_from_keys(k_ls_i, (gh, gw), patch_size, orig_hw_14, device=device)
+            tc_cont_b[bi] = torch.from_numpy(t_ls["eigvec"].astype(np.float32))
+
+            if gt_b_boxes:
+                iou_lls = M.max_iou_any_box(l_ls["box_xyxy"], gt_b_boxes)
+                bin_ious["lost_l_star_box"][gi] = iou_lls
+                bin_hits["lost_l_star_box"][gi] = 1.0 if iou_lls >= 0.5 else 0.0
+                iou_tls = M.max_iou_any_box(t_ls["box_xyxy"], gt_b_boxes)
+                bin_ious["tokencut_l_star_box"][gi] = iou_tls
+                bin_hits["tokencut_l_star_box"][gi] = 1.0 if iou_tls >= 0.5 else 0.0
+
+            if last_l == l_star:
+                bin_ious["lost_last_box"][gi] = bin_ious["lost_l_star_box"][gi]
+                bin_hits["lost_last_box"][gi] = bin_hits["lost_l_star_box"][gi]
+                bin_ious["tokencut_last_box"][gi] = bin_ious["tokencut_l_star_box"][gi]
+                bin_hits["tokencut_last_box"][gi] = bin_hits["tokencut_l_star_box"][gi]
+            else:
+                k_last_i = kp_last_b[bi].transpose(0, 1).reshape(N_p, H_n * d_h).numpy()
+                l_la = D.lost_box_from_keys(k_last_i, (gh, gw), patch_size, orig_hw_14)
+                t_la = D.tokencut_box_from_keys(k_last_i, (gh, gw), patch_size, orig_hw_14, device=device)
+                if gt_b_boxes:
+                    iou_lla = M.max_iou_any_box(l_la["box_xyxy"], gt_b_boxes)
+                    bin_ious["lost_last_box"][gi] = iou_lla
+                    bin_hits["lost_last_box"][gi] = 1.0 if iou_lla >= 0.5 else 0.0
+                    iou_tla = M.max_iou_any_box(t_la["box_xyxy"], gt_b_boxes)
+                    bin_ious["tokencut_last_box"][gi] = iou_tla
+                    bin_hits["tokencut_last_box"][gi] = 1.0 if iou_tla >= 0.5 else 0.0
+
+        # Continuous saliency maps on GPU
+        gt_masks_b = _rasterize_batch_gt_masks(gt_boxes_list[st:en], target_size)
+        gt_b = torch.from_numpy(gt_masks_b).to(device)
+
+        m_last = ca_last_b.mean(dim=1).to(device)
+        m_ls = ca_ls_b.mean(dim=1).to(device)
+        m_lsw = (ca_ls_b * wh_b.unsqueeze(-1)).sum(dim=1).to(device)
         q98 = torch.quantile(m_ls, 0.98, dim=1, keepdim=True)
         m_clip98 = torch.minimum(m_ls, q98)
 
-        pn_b = pn_ls[st:en]
         med = pn_b.median(dim=1, keepdim=True).values
         mad = (pn_b - med).abs().median(dim=1, keepdim=True).values
         out_b = ((mad > 0) & (pn_b > (med + 5.0 * mad))).to(device)
         m_noout = m_ls.masked_fill(out_b, 0.0)
 
-        m_lost = _lost_continuous_batch(kp_ls[st:en].to(device).float())
-        m_tc = tc_lstar_cont[st:en].to(device)
+        m_lost = _lost_continuous_batch(kp_b.to(device))
+        m_tc = tc_cont_b.to(device)
+
         if branch == "HIGH":
-            m_ralr = (betas_ls[st:en].to(device) * wh_ls[st:en].to(device).unsqueeze(-1)).sum(dim=1)
+            qg_b_np = qg_b.numpy()
+            qp_b_np = qp_b.numpy()
+            Q_c = np.empty((B_cur, H_n, keydom.NUM_QUERIES, d_h), dtype=np.float32)
+            for bi in range(B_cur):
+                gi = st + bi
+                excl = cal_pos_map[gi] if gi in cal_pos_map else (len(qg_cal_lstar) + gi)
+                Q_c[bi] = keydom.build_query_set_64(qg_b_np[bi], qp_b_np[bi], qg_cal_lstar, image_idx=excl, seed=seed + gi)
+            Qt = torch.as_tensor(Q_c, dtype=torch.float32, device=device)
+            Kt = kp_b.to(device)
+            logits = (torch.einsum("bhqd,bhnd->bhqn", Qt, Kt) * float(scales[l_star])).to(torch.float64)
+            mu = logits.mean(dim=(-2, -1), keepdim=True)
+            betas_b = (logits.mean(dim=-2, keepdim=True) - mu).squeeze(-2).float()
+            m_ralr = (betas_b * wh_b.to(device).unsqueeze(-1)).sum(dim=1)
         else:
             m_ralr = m_noout
 
@@ -533,7 +537,6 @@ def run_track2_grid14(
         for meth, grid_flat in raw_dict.items():
             maps_t = _upsample_norm_batch(grid_flat.reshape(-1, gh, gw), target_size)
             per_img_auc[meth][st:en] = box_auc_torch(maps_t, gt_b.float()).cpu().numpy()
-            B_cur = maps_t.shape[0]
             argm = maps_t.reshape(B_cur, -1).argmax(dim=1)
             gt_flat = gt_b.reshape(B_cur, -1)
             has_fg = gt_flat.any(dim=1).cpu().numpy()
@@ -550,7 +553,16 @@ def run_track2_grid14(
                 per_img_otsu_fg[meth][gi] = float(omask.mean())
                 per_img_otsu_hit[meth][gi] = 1.0 if M.max_iou_any_box(obox, gt_boxes_list[gi]) >= 0.5 else 0.0
 
-    del kp_ls, kp_last, betas_ls, wh_ls, ca_ls, pn_ls, ca_last, tc_lstar_cont, model
+        if en % 2048 < batch_size or en == n_img:
+            print(
+                f"  [{model_id} grid14] {en}/{n_img} "
+                f"| RALR AUC={float(np.nanmean(per_img_auc['ralr_adaptive'][:en])):.4f} "
+                f"| {time.perf_counter() - t_ext:.1f}s",
+                flush=True,
+            )
+
+    extract_sec = extract_sec_acc
+    del qg_cal_lstar, model
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
