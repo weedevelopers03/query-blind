@@ -338,3 +338,72 @@ def test_e2e_i4_stitching_runner_timm_and_openclip(tmp_path: Path):
     assert set(payload["runs"].keys()) == expected
     assert np.isfinite(payload["runs"]["dino_vits16__to__openclip_vitb16"]["by_layer"]["l10"]["stitched_box_auc"])
     assert (out_dir / "i4_stitching_report.json").is_file()
+
+
+def test_e2e_discovery_benchmarks_voc12_and_coco20k(tmp_path: Path):
+    from scripts.run_discovery_benchmarks import main as run_disc_main
+
+    # Synthetic VOC2012 (4 images)
+    voc = tmp_path / "VOCdevkit" / "VOC2012"
+    (voc / "ImageSets" / "Main").mkdir(parents=True)
+    (voc / "JPEGImages").mkdir(parents=True)
+    (voc / "Annotations").mkdir(parents=True)
+    rng = np.random.default_rng(0)
+    ids = []
+    for i in range(4):
+        iid = f"2012_00000{i + 1}"
+        ids.append(iid)
+        arr = rng.integers(0, 255, size=(80, 96, 3), dtype=np.uint8)
+        Image.fromarray(arr).save(voc / "JPEGImages" / f"{iid}.jpg")
+        (voc / "Annotations" / f"{iid}.xml").write_text(
+            "<annotation><size><width>96</width><height>80</height></size>"
+            "<object><difficult>0</difficult><bndbox><xmin>12</xmin><ymin>10</ymin><xmax>70</xmax><ymax>65</ymax></bndbox></object>"
+            "</annotation>"
+        )
+    (voc / "ImageSets" / "Main" / "trainval.txt").write_text("\n".join(ids) + "\n")
+
+    out_voc = tmp_path / "out_voc12"
+    p_voc = run_disc_main([
+        "--dataset", "voc12",
+        "--voc_root", str(tmp_path),
+        "--models", "dino_vits16",
+        "--tracks", "both",
+        "--cal_n", "2",
+        "--batch_size", "2",
+        "--out_dir", str(out_voc),
+        "--smoke_random",
+    ])
+    assert p_voc["n_images"] == 4
+    assert "track1_native_res" in p_voc["models"]["dino_vits16"]
+    assert "track2_grid14" in p_voc["models"]["dino_vits16"]
+    assert (out_voc / "voc12_discovery_report.json").is_file()
+
+    # Synthetic COCO20k (4 images)
+    coco_dir = tmp_path / "train2014"
+    coco_dir.mkdir()
+    imgs_meta, anns_meta = [], []
+    for i in range(4):
+        fn = f"COCO_train2014_{i + 1:06d}.jpg"
+        arr = rng.integers(0, 255, size=(72, 88, 3), dtype=np.uint8)
+        Image.fromarray(arr).save(coco_dir / fn)
+        imgs_meta.append({"id": i + 1, "file_name": fn, "width": 88, "height": 72})
+        anns_meta.append({"image_id": i + 1, "iscrowd": 0, "bbox": [10, 8, 40, 36]})
+    inst = tmp_path / "instances_train2014.json"
+    inst.write_text(json.dumps({"images": imgs_meta, "annotations": anns_meta}))
+
+    out_coco = tmp_path / "out_coco"
+    p_coco = run_disc_main([
+        "--dataset", "coco20k",
+        "--coco_images_dir", str(coco_dir),
+        "--coco_instances_json", str(inst),
+        "--models", "dino_vits16",
+        "--tracks", "both",
+        "--cal_n", "2",
+        "--batch_size", "2",
+        "--out_dir", str(out_coco),
+        "--smoke_random",
+    ])
+    assert p_coco["n_images"] == 4
+    assert "track1_native_res" in p_coco["models"]["dino_vits16"]
+    assert "track2_grid14" in p_coco["models"]["dino_vits16"]
+    assert (out_coco / "coco20k_discovery_report.json").is_file()

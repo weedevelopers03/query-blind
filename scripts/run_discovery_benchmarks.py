@@ -84,7 +84,7 @@ def load_voc_trainval(voc_root: str | Path, year: str = "2012") -> list[dict]:
         if gt_boxes:
             items.append({
                 "id": img_id,
-                "image_path": str(img_path),
+                "image_path": img_path,
                 "gt_boxes": gt_boxes,
                 "xml_w": xml_w,
                 "xml_h": xml_h,
@@ -149,7 +149,7 @@ def load_coco20k(
         if clamped:
             items.append({
                 "id": str(iid),
-                "image_path": str(img_path),
+                "image_path": img_path,
                 "gt_boxes": clamped,
                 "xml_w": xml_w,
                 "xml_h": xml_h,

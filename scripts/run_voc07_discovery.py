@@ -224,7 +224,7 @@ def run_track1_native_res(
         tc_hits[idx] = 1.0 if t_iou >= 0.5 else 0.0
 
         if save_preds_dir is not None:
-            fname = it["image_path"].name
+            fname = Path(it["image_path"]).name
             lost_preds[fname] = np.asarray(l_box, dtype=np.float64)
             tc_preds[fname] = np.asarray(t_box, dtype=np.float64)
             csv_rows.append([
