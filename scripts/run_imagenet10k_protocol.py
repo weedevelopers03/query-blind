@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -56,14 +57,25 @@ def freeze_deterministic_split(
         raise FileNotFoundError(f"Directory not found: {root}")
 
     exts = {".jpeg", ".jpg", ".png", ".webp"}
-    all_files = sorted(p for p in root.rglob("*") if p.suffix.lower() in exts)
     excl = exclude_stems or set()
-
     entries = []
-    for p in all_files:
-        if p.stem in excl:
-            continue
-        entries.append(str(p.relative_to(root)) if store_relative_path else p.stem)
+    # Fast os.walk scan (5-10x faster than Path.rglob on 1.28M-file ILSVRC train mounts)
+    root_str = str(root)
+    for dirpath, dirnames, filenames in os.walk(root_str):
+        dirnames.sort()
+        rel_dir = os.path.relpath(dirpath, root_str)
+        for fn in sorted(filenames):
+            dot = fn.rfind(".")
+            if dot < 0 or fn[dot:].lower() not in exts:
+                continue
+            stem = fn[:dot]
+            if stem in excl:
+                continue
+            if store_relative_path:
+                entries.append(fn if rel_dir == "." else os.path.join(rel_dir, fn))
+            else:
+                entries.append(stem)
+    entries.sort()
 
     if len(entries) < n_images:
         raise ValueError(f"Requested {n_images} images from {root}, but only {len(entries)} eligible images found")
@@ -88,7 +100,9 @@ def freeze_deterministic_split(
 def _run_cmd(cmd: list[str], dry_run: bool = False) -> None:
     print("[CMD]", " ".join(cmd), flush=True)
     if not dry_run:
-        subprocess.run(cmd, check=True, cwd=str(REPO_ROOT))
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(REPO_ROOT)
+        subprocess.run(cmd, check=True, cwd=str(REPO_ROOT), env=env)
 
 
 def main(argv=None):
@@ -147,6 +161,7 @@ def main(argv=None):
                 "--models", args.models,
                 "--batch_size", str(args.batch_size),
                 "--out_dir", str(out_root / "m1_m2_10k"),
+                "--resume",
             ], dry_run=args.dry_run)
         elif st == "m4":
             _run_cmd([
@@ -155,10 +170,10 @@ def main(argv=None):
                 "--images_dir", args.val_images_dir,
                 "--imagenet_xml_dir", args.imagenet_xml_dir,
                 "--split_file", str(val_split),
-                "--n_images", str(args.n_val),
                 "--models", args.models,
                 "--batch_size", str(args.batch_size),
                 "--out_dir", str(out_root / "m4_10k"),
+                "--resume",
             ], dry_run=args.dry_run)
         elif st == "ralr":
             _run_cmd([
@@ -167,10 +182,10 @@ def main(argv=None):
                 "--images_dir", args.val_images_dir,
                 "--imagenet_xml_dir", args.imagenet_xml_dir,
                 "--split_file", str(val_split),
-                "--n_images", str(args.n_val),
                 "--models", args.models,
                 "--batch_size", str(args.batch_size),
                 "--out_dir", str(out_root / "ralr_10k"),
+                "--resume",
             ], dry_run=args.dry_run)
         elif st == "i3_c2":
             _run_cmd([

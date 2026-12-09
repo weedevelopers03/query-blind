@@ -59,7 +59,7 @@ from measures.similarity import (
     sample_r3_patch_indices,
 )
 from scripts.run_pilot_interventions_i1_i2 import _imagenet_synset_to_idx, _parse_ilsvrc_xml_synset
-from scripts.run_pilot_m1_m2 import _git_sha, load_pilot_model
+from scripts.run_pilot_m1_m2 import _git_sha, load_pilot_model, resolve_model_ids
 
 ZOO12_MODELS = (
     "dino_vits16",
@@ -525,7 +525,7 @@ def main(argv=None):
         cal_samples = all_gal[:n_cal]
         gallery_samples = all_gal[n_cal:]
 
-    model_ids = [m.strip() for m in args.models.split(",") if m.strip()]
+    model_ids = resolve_model_ids(args.models)
     summaries = {}
     for mid in model_ids:
         ckpt_json = per_model_dir / f"{mid}.json"
