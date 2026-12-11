@@ -368,12 +368,25 @@ def main(argv=None):
         if p.exists():
             datasets[name] = analyze_dataset(name, p, registry, n_boot=args.n_boot)
 
+    def _sanitize_json(obj):
+        if isinstance(obj, float):
+            if math.isnan(obj):
+                return None
+            if math.isinf(obj):
+                return "inf" if obj > 0 else "-inf"
+            return obj
+        if isinstance(obj, dict):
+            return {k: _sanitize_json(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [_sanitize_json(v) for v in obj]
+        return obj
+
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    payload = {"n_boot": int(args.n_boot), "datasets": datasets}
+    payload = _sanitize_json({"n_boot": int(args.n_boot), "datasets": datasets})
     json_path = out_dir / "zoo24_confound_stats.json"
     md_path = out_dir / "zoo24_confound_stats.md"
-    json_path.write_text(json.dumps(payload, indent=2))
+    json_path.write_text(json.dumps(payload, indent=2, allow_nan=False))
     md_text = render_markdown(payload)
     md_path.write_text(md_text)
     print(md_text)
