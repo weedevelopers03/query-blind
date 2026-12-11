@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Figure 7 (Action A2, §6.2 — Thesis Defense Mechanism Figure):
-Causal per-token [CLS] attention-mass redistribution under I1-S4 on DeiT-III vs. DINO S/16 control.
+"""Figure 7 (Extended Action A2, §6.2): 8-Model Three-Way Causal Taxonomy of Query-Swap Attention Redistribution.
 
 Reads verbatim from:
-  - <results_dir>/deit3_i1_s4_mass_shift/deit3_i1_s4_mass_shift.json
+  - <results_dir>/extended_a2_mass_shift/extended_a2_mass_shift.json
 """
 from __future__ import annotations
 
@@ -13,123 +12,143 @@ from pathlib import Path
 
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _style import apply_pub_style, parse_fig_args, save_figure
 
 
 def main() -> None:
-    args = parse_fig_args("Generate Figure 7: Action A2 DeiT-III I1-S4 causal attention-mass shift.")
+    args = parse_fig_args("Generate Figure 7: Extended A2 8-Model 3-Way Causal Taxonomy.")
     apply_pub_style()
 
-    p = args.results_dir / "deit3_i1_s4_mass_shift" / "deit3_i1_s4_mass_shift.json"
+    p = args.results_dir / "extended_a2_mass_shift" / "extended_a2_mass_shift.json"
     data = json.loads(p.read_text())["models"]
 
     order = [
-        ("deit3_small_patch16_224", "DeiT-III S/16\n(IN-1K)"),
-        ("deit3_small_patch16_224_in21k", "DeiT-III S/16*\n(IN-21K)"),
-        ("dino_vits16", "DINO S/16\n(SSL Control)"),
+        ("deit3_small_patch16_224", "DeiT-III S (1K)", "label"),
+        ("deit3_small_patch16_224_in21k", "DeiT-III S (21K)", "label"),
+        ("augreg_vits16_in21k", "AugReg S (21K)", "label"),
+        ("augreg_vitb16_in21k", "AugReg B (21K)", "label"),
+        ("openai_clip_vitb16", "OpenAI CLIP B", "clip"),
+        ("openclip_vitb16", "OpenCLIP B", "clip"),
+        ("metaclip_vitb16", "MetaCLIP B", "clip"),
+        ("dino_vits16", "DINO S/16 (SSL)", "ssl"),
     ]
+    grp_col = {"label": "#C0392B", "clip": "#D97706", "ssl": "#1B5E8A"}
+    grp_mk = {"label": "s", "clip": "^", "ssl": "o"}
 
-    fig, axes = plt.subplots(1, 3, figsize=(14.4, 4.7), constrained_layout=True)
+    fig, axes = plt.subplots(1, 3, figsize=(15.0, 5.0), constrained_layout=True)
 
-    # --- Panel A: Net Attention Mass Shift by Disjoint Group (FG, BG_high_c, BG_rest, OUT) ---
+    # --- Panel A: Net Attention Mass Shift (Delta FG vs Delta OUT, 95% CI) across all 8 models ---
     ax = axes[0]
-    x = np.arange(len(order))
-    w = 0.20
-    groups = [
-        ("FG", "FG (Object)", "#0F766E"),
-        ("OUT", "OUT (High-Norm Sinks)", "#DC2626"),
-        ("BG_high_c_top10pct", "BG_high_c (Top-10% M3)", "#D97706"),
-        ("BG_rest", "BG_rest", "#94A3B8"),
-    ]
-    for g_idx, (gk, glbl, gcol) in enumerate(groups):
-        vals = [data[m]["groups"][gk]["delta_mass_mean"] * 100 for m, _ in order]
-        los = [(data[m]["groups"][gk]["delta_mass_mean"] - data[m]["groups"][gk]["delta_mass_ci95"][0]) * 100 for m, _ in order]
-        his = [(data[m]["groups"][gk]["delta_mass_ci95"][1] - data[m]["groups"][gk]["delta_mass_mean"]) * 100 for m, _ in order]
-        pos = x + (g_idx - 1.5) * w
-        ax.bar(pos, vals, width=w, color=gcol, edgecolor="#0F172A", lw=0.65, label=glbl)
-        ax.errorbar(pos, vals, yerr=[los, his], fmt="none", ecolor="#0F172A", elinewidth=0.9, capsize=2)
-        for i, v in enumerate(vals):
-            if abs(v) >= 1.4:
-                dy = 0.7 if v >= 0 else -0.9
-                va = "bottom" if v >= 0 else "top"
-                ax.text(pos[i], v + (his[i] if v >= 0 else -los[i]) + dy, f"{v:+.1f}%",
-                        ha="center", va=va, fontsize=6.9, fontweight="bold", color="#0F172A")
+    y = np.arange(len(order))
+    h = 0.34
+    dfg = np.array([data[m]["groups"]["FG"]["delta_mass_mean"] * 100 for m, _, _ in order])
+    dfg_lo = np.array([(data[m]["groups"]["FG"]["delta_mass_mean"] - data[m]["groups"]["FG"]["delta_mass_ci95"][0]) * 100 for m, _, _ in order])
+    dfg_hi = np.array([(data[m]["groups"]["FG"]["delta_mass_ci95"][1] - data[m]["groups"]["FG"]["delta_mass_mean"]) * 100 for m, _, _ in order])
 
-    ax.axhline(0.0, color="#0F172A", lw=1.0)
-    ax.set_xticks(x)
-    ax.set_xticklabels([lbl for _, lbl in order])
-    ax.set_ylim(-20.5, 21.5)
-    ax.set_ylabel("Net [CLS] Attention Mass Shift (S4 − True, %)")
-    ax.set_title("A. Where Attention Moves Under I1-S4 (l = 11)")
-    ax.legend(loc="lower right", fontsize=7.0, ncol=1)
+    dout = np.array([data[m]["groups"]["OUT"]["delta_mass_mean"] * 100 for m, _, _ in order])
+    dout_lo = np.array([(data[m]["groups"]["OUT"]["delta_mass_mean"] - data[m]["groups"]["OUT"]["delta_mass_ci95"][0]) * 100 for m, _, _ in order])
+    dout_hi = np.array([(data[m]["groups"]["OUT"]["delta_mass_ci95"][1] - data[m]["groups"]["OUT"]["delta_mass_mean"]) * 100 for m, _, _ in order])
 
-    # --- Panel B: True vs. S4 Total Mass Breakdown (Stacked: FG / BG / OUT) ---
-    ax = axes[1]
-    w2 = 0.32
-    for i, (m, _) in enumerate(order):
-        g = data[m]["groups"]
-        for k_idx, (key, dx, alpha) in enumerate([("true_mass_mean", -w2 / 2 - 0.02, 0.92), ("s4_mass_mean", w2 / 2 + 0.02, 0.62)]):
-            fg = g["FG"][key] * 100
-            bg = g["BG"][key] * 100
-            ou = g["OUT"][key] * 100
-            lbl_fg = "FG" if (i == 0 and k_idx == 0) else None
-            lbl_bg = "BG" if (i == 0 and k_idx == 0) else None
-            lbl_ou = "OUT" if (i == 0 and k_idx == 0) else None
-            ax.bar(i + dx, fg, w2, color="#0F766E", alpha=alpha, edgecolor="#0F172A", lw=0.6, label=lbl_fg)
-            ax.bar(i + dx, bg, w2, bottom=fg, color="#F59E0B", alpha=alpha, edgecolor="#0F172A", lw=0.6, label=lbl_bg)
-            ax.bar(i + dx, ou, w2, bottom=fg + bg, color="#DC2626", alpha=alpha, edgecolor="#0F172A", lw=0.6, label=lbl_ou)
-            ax.text(i + dx, 102, "True" if k_idx == 0 else "S4", ha="center", va="bottom", fontsize=7.2,
-                    fontweight="bold" if k_idx == 0 else "normal", color="#334155")
-            if fg >= 15:
-                ax.text(i + dx, fg / 2, f"{fg:.0f}%", ha="center", va="center", fontsize=7.3, fontweight="bold", color="white")
-            if ou >= 10:
-                ax.text(i + dx, fg + bg + ou / 2, f"{ou:.0f}%", ha="center", va="center", fontsize=7.3, fontweight="bold", color="white")
+    ax.axvline(0.0, color="#0F172A", lw=0.9)
+    ax.axhspan(-0.5, 3.5, color="#FEF2F2", alpha=0.55, zorder=0)
+    ax.axhspan(3.5, 6.5, color="#FFFBEB", alpha=0.65, zorder=0)
+    ax.axhspan(6.5, 7.5, color="#EFF6FF", alpha=0.65, zorder=0)
+    ax.axhline(3.5, color="#94A3B8", ls=":", lw=0.9)
+    ax.axhline(6.5, color="#94A3B8", ls=":", lw=0.9)
 
-    ax.set_xticks(x)
-    ax.set_xticklabels([lbl for _, lbl in order])
-    ax.set_ylim(0, 114)
-    ax.set_ylabel("Share of Total Patch Attention Mass (%)")
-    ax.set_title("B. True Query vs. In-Manifold S4 Mass Composition")
-    ax.legend(loc="lower right", fontsize=7.5, ncol=3)
-
-    # --- Panel C: Where Does LOST Attention Mass Come From? (BG_high_c + OUT vs FG) ---
-    ax = axes[2]
-    w3 = 0.28
-    lost_bho = [data[m]["shortcut_loss_test"]["frac_of_lost_mass_on_BG_high_c_or_OUT"]["mean"] * 100 for m, _ in order]
-    lost_bho_lo = [(data[m]["shortcut_loss_test"]["frac_of_lost_mass_on_BG_high_c_or_OUT"]["mean"] -
-                    data[m]["shortcut_loss_test"]["frac_of_lost_mass_on_BG_high_c_or_OUT"]["ci95"][0]) * 100 for m, _ in order]
-    lost_bho_hi = [(data[m]["shortcut_loss_test"]["frac_of_lost_mass_on_BG_high_c_or_OUT"]["ci95"][1] -
-                    data[m]["shortcut_loss_test"]["frac_of_lost_mass_on_BG_high_c_or_OUT"]["mean"]) * 100 for m, _ in order]
-
-    lost_fg = [data[m]["shortcut_loss_test"]["frac_of_lost_mass_on_FG"]["mean"] * 100 for m, _ in order]
-    lost_fg_lo = [(data[m]["shortcut_loss_test"]["frac_of_lost_mass_on_FG"]["mean"] -
-                   data[m]["shortcut_loss_test"]["frac_of_lost_mass_on_FG"]["ci95"][0]) * 100 for m, _ in order]
-    lost_fg_hi = [(data[m]["shortcut_loss_test"]["frac_of_lost_mass_on_FG"]["ci95"][1] -
-                   data[m]["shortcut_loss_test"]["frac_of_lost_mass_on_FG"]["mean"]) * 100 for m, _ in order]
-
-    ax.bar(x - w3 / 2, lost_bho, w3, color="#DC2626", edgecolor="#0F172A", lw=0.7, label="Lost from OUT + BG_high_c")
-    ax.errorbar(x - w3 / 2, lost_bho, yerr=[lost_bho_lo, lost_bho_hi], fmt="none", ecolor="#0F172A", lw=1.0, capsize=2.5)
-    ax.bar(x + w3 / 2, lost_fg, w3, color="#1B5E8A", edgecolor="#0F172A", lw=0.7, label="Lost from FG (Object)")
-    ax.errorbar(x + w3 / 2, lost_fg, yerr=[lost_fg_lo, lost_fg_hi], fmt="none", ecolor="#0F172A", lw=1.0, capsize=2.5)
+    ax.barh(y - h / 2, dfg, height=h, color="#0F766E", edgecolor="#0F172A", lw=0.55, label="$\\Delta$FG mass (%)")
+    ax.errorbar(dfg, y - h / 2, xerr=[dfg_lo, dfg_hi], fmt="none", ecolor="#0F172A", lw=0.9, capsize=2)
+    ax.barh(y + h / 2, dout, height=h, color="#DC2626", edgecolor="#0F172A", lw=0.55, label="$\\Delta$OUT mass (%)")
+    ax.errorbar(dout, y + h / 2, xerr=[dout_lo, dout_hi], fmt="none", ecolor="#0F172A", lw=0.9, capsize=2)
 
     for i in range(len(order)):
-        ax.text(x[i] - w3 / 2, lost_bho[i] + lost_bho_hi[i] + 1.8, f"{lost_bho[i]:.1f}%",
-                ha="center", va="bottom", fontsize=8.0, fontweight="bold", color="#991B1B")
-        ax.text(x[i] + w3 / 2, lost_fg[i] + lost_fg_hi[i] + 1.8, f"{lost_fg[i]:.1f}%",
-                ha="center", va="bottom", fontsize=8.0, fontweight="bold", color="#1B5E8A")
+        if abs(dfg[i]) >= 1.5:
+            ax.text(dfg[i] + (0.6 if dfg[i] >= 0 else -0.6), i - h / 2, f"{dfg[i]:+.1f}%",
+                    ha="left" if dfg[i] >= 0 else "right", va="center", fontsize=6.9, fontweight="bold", color="#0F766E")
+        if abs(dout[i]) >= 1.5:
+            ax.text(dout[i] - 0.6, i + h / 2, f"{dout[i]:+.1f}%",
+                    ha="right", va="center", fontsize=6.9, fontweight="bold", color="#991B1B")
 
-    ax.set_xticks(x)
-    ax.set_xticklabels([lbl for _, lbl in order])
-    ax.set_ylim(0, 108)
-    ax.set_ylabel("Share of Total Negative Shift max(−Δa, 0) (%)")
-    ax.set_title("C. Source of Lost Mass: Shortcuts vs. Object")
-    ax.legend(loc="upper center", fontsize=7.4, ncol=2)
+    ax.set_yticks(y)
+    ax.set_yticklabels([lbl for _, lbl, _ in order], fontsize=8.0)
+    ax.invert_yaxis()
+    ax.set_xlim(-21.5, 22.0)
+    ax.set_xlabel("Net [CLS] Attention Mass Shift (S4 − True, %)")
+    ax.set_title("A. Exact Mass Shift ($\\Delta$FG + $\\Delta$BG + $\\Delta$OUT = 0)")
+    ax.legend(loc="lower right", fontsize=7.3)
+
+    # --- Panel B: 3-Way Causal Taxonomy Scatter (Baseline OUT% vs I1-S4 Delta box-AUC) ---
+    ax = axes[1]
+    ax.axhline(0.0, color="#64748B", ls="--", lw=1.0, zorder=1)
+    offsets = {
+        "deit3_small_patch16_224": (6, 4),
+        "deit3_small_patch16_224_in21k": (-12, -14),
+        "augreg_vits16_in21k": (6, -5),
+        "augreg_vitb16_in21k": (-48, 8),
+        "openai_clip_vitb16": (-52, 8),
+        "openclip_vitb16": (-12, 9),
+        "metaclip_vitb16": (-46, -14),
+        "dino_vits16": (7, -6),
+    }
+    for m, lbl, grp in order:
+        out_base = data[m]["groups"]["OUT"]["true_mass_mean"] * 100.0
+        d_auc = data[m]["box_auc_check"]["delta_box_auc"] * 100.0
+        ci_lo = (data[m]["box_auc_check"]["delta_box_auc"] - data[m]["box_auc_check"]["delta_box_auc_ci95"][0]) * 100.0
+        ci_hi = (data[m]["box_auc_check"]["delta_box_auc_ci95"][1] - data[m]["box_auc_check"]["delta_box_auc"]) * 100.0
+        ax.errorbar(out_base, d_auc, yerr=[[ci_lo], [ci_hi]], fmt=grp_mk[grp], color=grp_col[grp],
+                    ms=7.5, mec="#0F172A", mew=0.7, elinewidth=1.1, capsize=2.5, zorder=5)
+        dx, dy = offsets[m]
+        ax.annotate(lbl.replace(" (SSL)", ""), (out_base, d_auc), textcoords="offset points",
+                    xytext=(dx, dy), fontsize=7.2, color="#1E293B",
+                    fontweight="bold" if grp == "label" else "normal")
+
+    ax.text(1.0, 5.85, "1. Query-Locked OUT\n(4/4 Label-Supervised:\n+2.6 to +5.4 pt)", fontsize=7.2, color="#991B1B",
+            bbox=dict(boxstyle="round,pad=0.28", fc="#FEF2F2", ec="#FCA5A5", lw=0.8), va="top")
+    ax.text(30, -1.05, "2. Key-Locked OUT\n(3/3 CLIP: 29–52% OUT,\nbut flat $\\Delta$AUC $\\approx 0$)", fontsize=7.2, color="#92400E",
+            bbox=dict(boxstyle="round,pad=0.28", fc="#FFFBEB", ec="#FCD34D", lw=0.8), va="top")
+    ax.text(1.5, 1.55, "3. Clean Keys\n(DINO SSL)", fontsize=7.2, color="#1E3A8A",
+            bbox=dict(boxstyle="round,pad=0.25", fc="#EFF6FF", ec="#93C5FD", lw=0.8), va="top")
+
+    ax.set_xlim(-2, 60)
+    ax.set_ylim(-2.4, 6.2)
+    ax.set_xlabel("Baseline [CLS] → OUT Attention Mass at l = 11 (%)")
+    ax.set_ylabel("I1-S4 Localization Shift ($\\Delta$box-AUC, pt)")
+    ax.set_title("B. Three-Way Causal Taxonomy of Shortcut Locks")
+    leg_b = [
+        Line2D([0], [0], marker="s", color="w", mfc="#C0392B", mec="#0F172A", ms=6.5, label="Label-Supervised (4/4)"),
+        Line2D([0], [0], marker="^", color="w", mfc="#D97706", mec="#0F172A", ms=6.5, label="Image-Text CLIP (3/3)"),
+        Line2D([0], [0], marker="o", color="w", mfc="#1B5E8A", mec="#0F172A", ms=6.5, label="SSL Control (DINO)"),
+    ]
+    ax.legend(handles=leg_b, loc="lower left", fontsize=7.0)
+
+    # --- Panel C: Source of Lost Mass (OUT + BG_high_c vs FG) ---
+    ax = axes[2]
+    lost_bho = np.array([data[m]["shortcut_loss_test"]["frac_of_lost_mass_on_BG_high_c_or_OUT"]["mean"] * 100 for m, _, _ in order])
+    lost_fg = np.array([data[m]["shortcut_loss_test"]["frac_of_lost_mass_on_FG"]["mean"] * 100 for m, _, _ in order])
+
+    ax.barh(y - h / 2, lost_bho, height=h, color="#DC2626", edgecolor="#0F172A", lw=0.55, label="Lost from OUT + BG$_{\\mathrm{high\\_c}}$")
+    ax.barh(y + h / 2, lost_fg, height=h, color="#1B5E8A", edgecolor="#0F172A", lw=0.55, label="Lost from FG (Object)")
+    ax.axhline(3.5, color="#94A3B8", ls=":", lw=0.9)
+    ax.axhline(6.5, color="#94A3B8", ls=":", lw=0.9)
+
+    for i in range(len(order)):
+        ax.text(lost_bho[i] + 1.0, i - h / 2, f"{lost_bho[i]:.1f}%", va="center", fontsize=6.9, fontweight="bold", color="#991B1B")
+        ax.text(lost_fg[i] + 1.0, i + h / 2, f"{lost_fg[i]:.1f}%", va="center", fontsize=6.9, color="#1B5E8A")
+
+    ax.set_yticks(y)
+    ax.set_yticklabels(["" for _ in order])
+    ax.invert_yaxis()
+    ax.set_xlim(0, 104)
+    ax.set_xlabel("Share of Negative Shift max($-\\Delta a$, 0) (%)")
+    ax.set_title("C. Source of Lost Attention Mass")
+    ax.legend(loc="center right", bbox_to_anchor=(0.99, 0.36), fontsize=7.0)
 
     fig.suptitle(
-        "Causal Mechanism of DeiT-III I1-S4 Gain (ImageNet-1K, N = 1,000, 5 Seeds, Image-Level 95% CI, Exploratory Single-Recipe)",
-        fontsize=10.5, fontweight="bold", y=1.03,
+        "Extended Causal Mechanism A2 Across 8 ViTs (ImageNet-1K, N = 1,000, 5 Seeds, l = 11, Mass Conservation Err < 9e-8)",
+        fontsize=10.8, fontweight="bold", y=1.03,
     )
     save_figure(fig, args.out_dir, "fig7_deit3_i1_s4_mechanism")
 

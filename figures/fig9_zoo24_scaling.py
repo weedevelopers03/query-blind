@@ -72,6 +72,7 @@ def main() -> None:
 
     cub = json.loads((args.results_dir / "zoo24_core_cub500" / "zoo24_core_report.json").read_text())
     in1k = json.loads((args.results_dir / "zoo24_core_in1k" / "zoo24_core_report.json").read_text())
+    lmm_stats = json.loads((args.results_dir / "zoo24_confound_stats" / "zoo24_confound_stats.json").read_text())["datasets"]
     reg = {r["id"]: r for r in yaml.safe_load((REPO_ROOT / "configs" / "checkpoints.yaml").read_text())}
 
     non_mae = [m for m in in1k["models"] if m != "mae_vitb16"]
@@ -148,67 +149,58 @@ def main() -> None:
     )
 
     # =====================================================================
-    # Panel B: Guide §10.3 Coefficient-Stability Plot (is_SSL, n = 23)
+    # Panel B: Zoo-24 Multi-Layer REML LMM (n=112 rows, 9 families, max VIF=4.16)
+    # Supervision vs. Total Training Compute Dissociation
     # =====================================================================
     ax = axes[0, 1]
-    is_ssl = np.array([1.0 if in1k["models"][m]["objective_group"] == "SSL" else 0.0 for m in non_mae])
-    cov_map = [
-        ("Unadjusted", []),
-        ("+ log10(params)", [np.array([np.log10(float(reg[m]["params_m"])) for m in non_mae])]),
-        ("+ log10(dataM)", [np.array([np.log10(float(reg[m]["pretrain_images_m"])) for m in non_mae])]),
-        ("+ log10(epochs)", [np.array([np.log10(float(reg[m]["epochs"])) for m in non_mae])]),
-        ("+ has_registers", [np.array([1.0 if int(reg[m]["registers"]) > 0 else 0.0 for m in non_mae])]),
-        ("+ patch_size (/14)", [np.array([1.0 if in1k["models"][m]["resolution"] == 196 else 0.0 for m in non_mae])]),
+    lmm_rows = [
+        ("IN-1K: Clean box-AUC", "imagenet_1k", "box_auc_attn"),
+        ("CUB-500: Clean box-AUC", "cub_500", "box_auc_attn"),
+        ("IN-1K: OUT Attn Mass", "imagenet_1k", "out_attn_mass_mean"),
+        ("CUB-500: OUT Attn Mass", "cub_500", "out_attn_mass_mean"),
+        ("IN-1K: OUT Share (M3)", "imagenet_1k", "share_out"),
+        ("CUB-500: OUT Share (M3)", "cub_500", "share_out"),
     ]
-    all_covs = [c[0] for _, c in cov_map[1:]]
-    specs = cov_map + [("ALL 5 covariates\n(full §10.3 model)", all_covs)]
-
-    y_in_auc = np.array([in1k["models"][m]["model_summary"]["clean_box_auc_at_l_star"] for m in non_mae])
-    y_in_out = np.array([in1k["models"][m]["model_summary"]["out_attn_mass_max_last_third"] for m in non_mae])
-    y_cu_auc = np.array([cub["models"][m]["model_summary"]["clean_box_auc_at_l_star"] for m in non_mae])
-    y_cu_out = np.array([cub["models"][m]["model_summary"]["out_attn_mass_max_last_third"] for m in non_mae])
-
-    yy = np.arange(len(specs))
+    yy = np.arange(len(lmm_rows))
     ax.axvline(0.0, color="#334155", ls="--", lw=1.0, zorder=1)
+    ax.axhspan(-0.5, 1.5, color="#EFF6FF", alpha=0.55, zorder=0)
+    ax.axhline(1.5, color="#94A3B8", ls=":", lw=0.9)
 
-    for idx, (label, clist) in enumerate(specs):
-        # ImageNet-1K box-AUC (+0.16 to +0.21)
-        b_ia, ci_ia, p_ia = _ols_ssl_coef_ci(y_in_auc, is_ssl, clist)
-        # CUB box-AUC (+0.18 to +0.22)
-        b_ca, ci_ca, p_ca = _ols_ssl_coef_ci(y_cu_auc, is_ssl, clist)
-        # ImageNet-1K OUT mass (-0.34 to -0.48)
-        b_io, ci_io, p_io = _ols_ssl_coef_ci(y_in_out, is_ssl, clist)
-        # CUB OUT mass (-0.28 to -0.45)
-        b_co, ci_co, p_co = _ols_ssl_coef_ci(y_cu_out, is_ssl, clist)
+    for idx, (_lbl, ds_k, out_k) in enumerate(lmm_rows):
+        fe = lmm_stats[ds_k]["multilayer_lmm_vif_lt10"][out_k]["fixed_effects"]
+        lt = fe["is_label_text"]
+        sm = fe["log10_samples_seen_m"]
 
-        ax.errorbar(b_ia, idx - 0.16, xerr=ci_ia, fmt="o", color="#1D4ED8", ms=5.5, elinewidth=1.6, capsize=2.8, zorder=4)
-        ax.errorbar(b_ca, idx + 0.16, xerr=ci_ca, fmt="s", color="#0F766E", ms=5.0, elinewidth=1.4, capsize=2.5, alpha=0.85, zorder=4)
-        ax.errorbar(b_io, idx - 0.16, xerr=ci_io, fmt="o", mfc="white", mec="#C0392B", color="#C0392B", ms=5.5, elinewidth=1.6, capsize=2.8, zorder=4)
-        ax.errorbar(b_co, idx + 0.16, xerr=ci_co, fmt="s", mfc="white", mec="#D97706", color="#D97706", ms=5.0, elinewidth=1.4, capsize=2.5, alpha=0.85, zorder=4)
+        b_lt, lo_lt, hi_lt, p_lt = lt["beta"], lt["ci95_t"][0], lt["ci95_t"][1], lt["p_t_conservative"]
+        b_sm, lo_sm, hi_sm, p_sm = sm["beta"], sm["ci95_t"][0], sm["ci95_t"][1], sm["p_t_conservative"]
 
-        if idx == len(specs) - 1:
-            ax.text(b_ia + ci_ia + 0.015, idx - 0.20, f"p={p_ia:.4f}", fontsize=7.2, color="#1D4ED8", fontweight="bold", va="center")
-            ax.text(b_io - ci_io - 0.015, idx - 0.20, f"p={p_io:.4f}", fontsize=7.2, color="#C0392B", fontweight="bold", va="center", ha="right")
+        ax.errorbar(b_lt, idx - 0.16, xerr=[[b_lt - lo_lt], [hi_lt - b_lt]],
+                    fmt="o", color="#1D4ED8", ms=5.8, elinewidth=1.7, capsize=2.8, zorder=4)
+        ax.errorbar(b_sm, idx + 0.16, xerr=[[b_sm - lo_sm], [hi_sm - b_sm]],
+                    fmt="^", color="#C0392B", ms=5.8, elinewidth=1.7, capsize=2.8, zorder=4)
 
-    ax.axhspan(len(specs) - 1.5, len(specs) - 0.5, color="#F8FAFC", zorder=0)
-    ax.axhline(len(specs) - 1.5, color="#94A3B8", ls=":", lw=0.9)
+        if p_lt < 0.05:
+            ax.text(lo_lt - 0.015, idx - 0.16, f"p={p_lt:.4f}", ha="right", va="center",
+                    fontsize=7.0, fontweight="bold", color="#1D4ED8")
+        if p_sm < 0.05:
+            ax.text(hi_sm + 0.015, idx + 0.16, f"p={p_sm:.4f}", ha="left", va="center",
+                    fontsize=7.0, fontweight="bold", color="#991B1B")
+
     ax.set_yticks(yy)
-    ax.set_yticklabels([s[0] for s in specs], fontsize=8.1)
-    ax.set_ylim(len(specs) - 0.35, -1.75)
-    ax.set_xlim(-0.74, 0.56)
-    ax.set_xlabel("OLS Coefficient on is_SSL (± 95% CI, df = 16 for full model)")
+    ax.set_yticklabels([r[0] for r in lmm_rows], fontsize=8.0)
+    ax.invert_yaxis()
+    ax.set_xlim(-0.46, 0.48)
+    ax.set_xlabel("REML LMM Fixed Effect β (± 95% CI, conservative df)")
     ax.set_title(
-        "B. Guide §10.3 Confound Stability (n = 23 models)\n"
-        "Objective effect survives every covariate (VIF<5 except data/epochs collinearity)",
-        fontsize=9.1,
+        "B. Multi-Layer REML LMM Dissociation (n = 112 rows, 9 families, VIF ≤ 4.16)\n"
+        "Supervision drives [CLS] AUC (−0.125); Compute drives OUT sinks (+0.195)",
+        fontsize=8.9,
     )
     leg_b = [
-        Line2D([0], [0], marker="o", color="#1D4ED8", ms=5.5, lw=1.4, label="IN-1K Clean box-AUC (+)"),
-        Line2D([0], [0], marker="s", color="#0F766E", ms=5.5, lw=1.4, label="CUB-500 Clean box-AUC (+)"),
-        Line2D([0], [0], marker="o", mfc="white", mec="#C0392B", color="#C0392B", ms=5.5, lw=1.4, label="IN-1K Max OUT Mass (−)"),
-        Line2D([0], [0], marker="s", mfc="white", mec="#D97706", color="#D97706", ms=5.5, lw=1.4, label="CUB-500 Max OUT Mass (−)"),
+        Line2D([0], [0], marker="o", color="#1D4ED8", ms=5.8, lw=1.6, label="β(Label/Text vs SSL) [df=7 families]"),
+        Line2D([0], [0], marker="^", color="#C0392B", ms=5.8, lw=1.6, label="β(log10 samples_seen) [1 SD compute]"),
     ]
-    ax.legend(handles=leg_b, loc="upper center", ncol=2, fontsize=7.2)
+    ax.legend(handles=leg_b, loc="lower left", fontsize=7.2)
 
     # =====================================================================
     # Panel C: H4 Three-Scale Register Pairs (DINOv2 S/14 -> B/14 -> L/14)
@@ -259,27 +251,24 @@ def main() -> None:
     ax.axhline(0.0, color="#64748B", ls="--", lw=1.1, zorder=1)
 
     win_summary = {}
-    for bname, rep, col, mk in [
-        ("CUB-500 (n=23)", cub, "#1B5E8A", "o"),
-        ("ImageNet-1K (n=23)", in1k, "#D97706", "s"),
+    for bname, rep, ds_k, col, mk in [
+        ("CUB-500 (n=23)", cub, "cub_500", "#1B5E8A", "o"),
+        ("ImageNet-1K (n=23)", in1k, "imagenet_1k", "#D97706", "s"),
     ]:
         xs = np.array([rep["models"][m]["model_summary"]["clean_box_auc_at_l_star"] for m in non_mae], dtype=float)
         ys = np.array([rep["models"][m]["model_summary"]["delta_box_auc_ralr"] for m in non_mae], dtype=float)
-        rho, p_rho = spearmanr(xs, ys)
+        fr = lmm_stats[ds_k]["ralr_floor_raiser_bca"]
         w_auc = int(np.sum(ys > 0.0))
         w_ot = sum(1 for m in non_mae if rep["models"][m]["model_summary"]["ralr_otsu_corloc"] > rep["models"][m]["model_summary"]["cls_otsu_corloc"])
         win_summary[bname] = (w_auc, w_ot)
         ax.scatter(xs, ys, s=48, marker=mk, color=col, edgecolors="#0F172A", lw=0.65, alpha=0.88, zorder=4)
-        # Fit OLS on the 22-model main band (excluding extreme AugReg-L outlier) and note explicitly in legend
-        mask_main = np.array([m != "augreg_vitl16_in21k" for m in non_mae])
-        reg_m = linregress(xs[mask_main], ys[mask_main])
-        xg = np.linspace(xs[mask_main].min() - 0.02, xs[mask_main].max() + 0.01, 80)
+        xg = np.linspace(xs.min() - 0.01, xs.max() + 0.01, 80)
         ax.plot(
             xg,
-            reg_m.intercept + reg_m.slope * xg,
+            fr["intercept"] + fr["slope"] * xg,
             color=col,
-            lw=2.1,
-            label=f"{bname}: ρ={rho:.3f} (p={p_rho:.1e}) | Otsu {w_ot}/23 [OLS excl. AugReg-L]",
+            lw=2.0,
+            label=f"{bname}: m={fr['slope']:.2f} BCa[{fr['ci95_bca'][0]:.2f},{fr['ci95_bca'][1]:.2f}], R²={fr['r_squared']:.2f} | Otsu {w_ot}/23",
         )
 
     # Annotate AugReg-L dynamically from loaded JSONs
