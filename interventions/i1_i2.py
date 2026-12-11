@@ -23,15 +23,50 @@ def sample_surrogate_queries_batch(
     q_g_all: np.ndarray,  # (I, H, d_h)
     pca: qii.QueryPCA,
     seed: int = 0,
+    *,
+    mode: str = "i1_protocol",
+    q_patches_all: np.ndarray | None = None,  # (I, H, N, d_h), only for mode="m1_exact", family="S3"
 ) -> np.ndarray:
-    """Generate (I, H, d_h) float32 surrogate queries for family in {S1, S2, S3, S4} (exact M1 definitions).
+    """Generate (I, H, d_h) float32 surrogate queries for family in {S1, S2, S3, S4}.
 
-    - S1: Isotropic Gaussian matched to each image's true ||q_g||_2 per head.
-    - S2: Empirical mean query mu across images (deterministic, image-independent).
-    - S3: Cross-image [CLS] query from a random different image (derangement, no self-match).
-    - S4: PCA-matched Gaussian in empirical query subspace matched to true ||q_g||_2.
+    Documented surrogate definitions (see docs/osf_preregistration.md §4):
+    - Default ``mode="i1_protocol"`` (frozen I1/A2 protocol used in archived thesis JSONs):
+        * I1-S1: Isotropic Gaussian matched to each image's true ||q_g||_2 per head (matches M1-S1).
+        * I1-S2: Empirical mean query mu across images (deterministic, 1 seed; differs from M1-S2).
+        * I1-S3: Cross-image [CLS] query from a random different image j != i (matches M1-S2).
+        * I1-S4: Norm-matched top-k PCA-subspace Gaussian mu + U (sigma * eps) (differs from M1-S4
+                 Haar rotation preserving q_perp; M1-S3 same-image patch query is not in I1-protocol).
+    - Optional ``mode="m1_exact"`` (exact Guide §2.2 / measures/qii.py definitions):
+        * M1-S1: Isotropic Gaussian matched to ||q_g||_2 (qii.make_surrogate_s1).
+        * M1-S2: Cross-image global query j != i (qii.make_surrogate_s2).
+        * M1-S3: Same-image random patch query (qii.make_surrogate_s3; requires q_patches_all).
+        * M1-S4: Haar random rotation of q_g inside whitened top-k PCA subspace (qii.make_surrogate_s4).
     """
     I, H, d_h = q_g_all.shape
+
+    if mode == "m1_exact":
+        out = np.empty((I, H, d_h), dtype=np.float32)
+        for i in range(I):
+            if family == "S1":
+                res = qii.make_surrogate_s1(q_g_all[i], qii._seed_rng(seed, i, 101))
+            elif family == "S2":
+                res = qii.make_surrogate_s2(i, q_g_all, seed=seed)
+            elif family == "S3":
+                if q_patches_all is None:
+                    raise ValueError("mode='m1_exact' with family='S3' requires q_patches_all (I, H, N, d_h)")
+                res = qii.make_surrogate_s3(q_patches_all[i], i, seed=seed)
+            elif family == "S4":
+                res = qii.make_surrogate_s4(q_g_all[i], pca, qii._seed_rng(seed, i, 404))
+            else:
+                raise ValueError(f"Unknown surrogate family {family!r}; expected one of S1..S4")
+            if res is None:
+                res = np.asarray(q_g_all[i], dtype=np.float32)
+            out[i] = res
+        return out
+
+    if mode != "i1_protocol":
+        raise ValueError(f"Unknown mode {mode!r}; expected 'i1_protocol' or 'm1_exact'")
+
     rng = np.random.default_rng(seed)
 
     if family == "S2":

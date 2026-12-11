@@ -596,6 +596,8 @@ def run_one_model_core(
                 "head_weights": wh_t,
                 "patch_norms": pn_t,
                 "betas": betas_l,
+                "k_patch": kp_t if qii_s4_m < R.FROZEN_TAU_Q else None,
+                "c_patch": c_all_t[:, layouts[l]["patch_idx"]] if qii_s4_m < R.FROZEN_TAU_Q else None,
                 "grid": grids[l],
             }
             del kp_t, qp_t, kp_np, qp_np, qg_t, qg_np, c_all_t, tn_all_t
@@ -619,6 +621,8 @@ def run_one_model_core(
     wh_ls = cached_for_ralr[l_star]["head_weights"]
     pn_ls = cached_for_ralr[l_star]["patch_norms"]
     betas_ls = cached_for_ralr[l_star]["betas"]
+    kp_ls_low = cached_for_ralr[l_star]["k_patch"]
+    cp_ls_low = cached_for_ralr[l_star]["c_patch"]
 
     per_img_auc = {m: np.full(n_img, np.nan, dtype=np.float64) for m in CORE_METHODS}
     per_img_pt = {m: np.full(n_img, np.nan, dtype=np.float64) for m in CORE_METHODS}
@@ -641,7 +645,17 @@ def run_one_model_core(
         mad = (pn_b - med).abs().median(dim=1, keepdim=True).values
         out_b = torch.where(mad > 0.0, pn_b > (med + 5.0 * mad), torch.zeros_like(pn_b, dtype=torch.bool)).to(device)
         m_noout = m_ls.masked_fill(out_b, 0.0)
-        m_ralr = (betas_ls[st:en].to(device) * wh_ls[st:en].to(device).unsqueeze(-1)).sum(dim=1) if branch == "HIGH" else m_noout
+        if branch == "HIGH":
+            m_ralr = (betas_ls[st:en].to(device) * wh_ls[st:en].to(device).unsqueeze(-1)).sum(dim=1)
+        else:
+            m_ralr = R.compute_ralr_low_batch(
+                ca_ls[st:en],
+                wh_ls[st:en],
+                pn_ls[st:en],
+                kp_ls_low[st:en],
+                patch_contrib_lstar=cp_ls_low[st:en] if cp_ls_low is not None else None,
+                seed=seed,
+            ).to(device)
 
         raw_dict = {
             "cls_last": m_last,

@@ -1,6 +1,6 @@
 # OSF Pre-Registration: Query-Blind Localization Audit
 
-- **Title:** Query-Blind Localization: A Training-Free Causal Audit of How Supervision Routes Object Information in Vision Foundation Models
+- **Title:** Query-Blind Localization: A Training-Free Audit of How Supervision Routes Object Information in Vision Foundation Models *(updated per Guide Fix 1 / §13.4 from initial "Causal Audit" wording; see §2 for explicit causal-path vs. observational-comparison scope)*
 - **Author:** Isma Anwar (`SP25-RCS-011`, MS Computer Science, COMSATS University Islamabad)
 - **Supervisor:** Dr. Tehseen Zia
 - **OSF Registration Timestamp:** *[recorded automatically by OSF upon freezing]*

@@ -25,6 +25,7 @@ import numpy as np
 from scipy import optimize, stats
 
 # --------------------------------------------------------------------------- Model family maps (OSF §1 & §5)
+# Frozen OSF §1 12-model confirmatory zoo sets (7 SSL + 4 label+text + 1 MAE)
 SSL_MODELS = frozenset({
     "dino_vits16",
     "ibot_vits16",
@@ -39,6 +40,23 @@ LABEL_TEXT_MODELS = frozenset({
     "deit3_small_patch16_224_in21k",
     "openclip_vitb16",
     "metaclip_vitb16",
+})
+# Extended Zoo-24 scaling sets (11 SSL + 12 label+text + 1 MAE)
+ZOO24_SSL_MODELS = SSL_MODELS | frozenset({
+    "dino_vitb16",
+    "mocov3_vits16",
+    "dinov2_vitl14",
+    "dinov2_vitl14_reg",
+})
+ZOO24_LABEL_TEXT_MODELS = LABEL_TEXT_MODELS | frozenset({
+    "deit3_base_patch16_224",
+    "deit3_base_patch16_224_in21k",
+    "augreg_vits16_in21k",
+    "augreg_vitb16_in21k",
+    "augreg_vitl16_in21k",
+    "openai_clip_vitb16",
+    "openclip_vitl14",
+    "metaclip_vitl14",
 })
 EXCLUDED_RECON_MODELS = frozenset({"mae_vitb16"})
 
@@ -66,9 +84,9 @@ def classify_supervision_group(model_id: str, objective: str | None = None) -> s
     """Map model_id / objective to binary OSF §3 contrast group: 'SSL', 'label+text', or 'reconstruction'."""
     if model_id in EXCLUDED_RECON_MODELS or (objective in RECON_OBJECTIVES):
         return "reconstruction"
-    if model_id in SSL_MODELS or (objective in SSL_OBJECTIVES):
+    if model_id in ZOO24_SSL_MODELS or (objective in SSL_OBJECTIVES):
         return "SSL"
-    if model_id in LABEL_TEXT_MODELS or (objective in LABEL_TEXT_OBJECTIVES):
+    if model_id in ZOO24_LABEL_TEXT_MODELS or (objective in LABEL_TEXT_OBJECTIVES):
         return "label+text"
     raise ValueError(f"Cannot classify supervision group for model_id={model_id!r}, objective={objective!r}")
 
@@ -95,6 +113,101 @@ def bootstrap_ci_at_alpha(boot_samples: np.ndarray, alpha: float = 0.05) -> tupl
     lo = float(np.quantile(b, alpha / 2.0))
     hi = float(np.quantile(b, 1.0 - alpha / 2.0))
     return lo, hi
+
+
+def bootstrap_bca_ci(
+    data: np.ndarray,
+    stat_fn=np.mean,
+    *,
+    n_boot: int = 2000,
+    alpha: float = 0.05,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Efron (1987) Bias-Corrected and Accelerated (BCa) bootstrap CI (Guide §10.2).
+
+    Computes exact bias-correction z0 from bootstrap resamples and acceleration a from
+    leave-one-out jackknife estimates, falling back gracefully to percentile endpoints
+    only when bootstrap variance or jackknife dispersion is zero.
+    """
+    arr = np.asarray(data, dtype=np.float64).reshape(-1)
+    arr = arr[np.isfinite(arr)]
+    n = int(arr.size)
+    if n == 0:
+        return {
+            "n": 0,
+            "n_boot": int(n_boot),
+            "alpha": float(alpha),
+            "estimate": float("nan"),
+            "ci_bca": [float("nan"), float("nan")],
+            "ci_percentile": [float("nan"), float("nan")],
+            "z0": float("nan"),
+            "accel": float("nan"),
+        }
+    theta_hat = float(stat_fn(arr))
+    if n == 1:
+        return {
+            "n": 1,
+            "n_boot": int(n_boot),
+            "alpha": float(alpha),
+            "estimate": theta_hat,
+            "ci_bca": [theta_hat, theta_hat],
+            "ci_percentile": [theta_hat, theta_hat],
+            "z0": 0.0,
+            "accel": 0.0,
+        }
+
+    rng = np.random.default_rng(int(seed))
+    idx = rng.integers(0, n, size=(int(n_boot), n))
+    if stat_fn is np.mean:
+        boot_vals = arr[idx].mean(axis=1)
+        total = float(arr.sum())
+        jack = (total - arr) / float(n - 1)
+    else:
+        boot_vals = np.array([float(stat_fn(arr[row])) for row in idx], dtype=np.float64)
+        jack = np.array([float(stat_fn(np.delete(arr, i))) for i in range(n)], dtype=np.float64)
+
+    p_lo, p_hi = bootstrap_ci_at_alpha(boot_vals, alpha=alpha)
+
+    # Bias-correction z0 = Phi^{-1}(prop < theta_hat)
+    prop_less = float(np.mean(boot_vals < theta_hat))
+    prop_less = min(max(prop_less, 1.0 / (2.0 * len(boot_vals))), 1.0 - 1.0 / (2.0 * len(boot_vals)))
+    z0 = float(stats.norm.ppf(prop_less))
+
+    # Jackknife acceleration a
+    jack_mean = float(jack.mean())
+    diff_j = jack_mean - jack
+    denom_sq = float(np.sum(diff_j ** 2))
+    if denom_sq <= 1e-24:
+        accel = 0.0
+    else:
+        accel = float(np.sum(diff_j ** 3) / (6.0 * (denom_sq ** 1.5)))
+
+    z_lo = float(stats.norm.ppf(alpha / 2.0))
+    z_hi = float(stats.norm.ppf(1.0 - alpha / 2.0))
+
+    def _adj_q(z_a: float) -> float:
+        denom = 1.0 - accel * (z0 + z_a)
+        if abs(denom) < 1e-12:
+            return alpha / 2.0 if z_a < 0 else 1.0 - alpha / 2.0
+        q = float(stats.norm.cdf(z0 + (z0 + z_a) / denom))
+        return min(max(q, 0.0), 1.0)
+
+    q1 = _adj_q(z_lo)
+    q2 = _adj_q(z_hi)
+    if q1 > q2:
+        q1, q2 = q2, q1
+    bca_lo = float(np.quantile(boot_vals, q1))
+    bca_hi = float(np.quantile(boot_vals, q2))
+    return {
+        "n": n,
+        "n_boot": int(n_boot),
+        "alpha": float(alpha),
+        "estimate": theta_hat,
+        "ci_bca": [bca_lo, bca_hi],
+        "ci_percentile": [p_lo, p_hi],
+        "z0": z0,
+        "accel": accel,
+    }
 
 
 def paired_bootstrap_test(
@@ -1202,4 +1315,216 @@ def fit_confound_regression_descriptive(
         "included_models": [r["model_id"] for r in complete_rows],
         "models_with_verify_flag": [r["model_id"] for r in complete_rows if r["verify_flag"]],
         "skipped_missing_covariates": skipped_missing,
+    }
+
+
+# --------------------------------------------------------------------------- §10.3 VIF & Multi-Layer Confound LMM
+def infer_model_family(model_id: str) -> str:
+    """Map checkpoint ID to its architecture/recipe family for (1 | model_family) random effects."""
+    mid = str(model_id).lower()
+    if mid.startswith("dinov3"):
+        return "dinov3"
+    if mid.startswith("dinov2"):
+        return "dinov2"
+    if mid.startswith("dino_"):
+        return "dino"
+    if mid.startswith("ibot"):
+        return "ibot"
+    if mid.startswith("mocov3"):
+        return "mocov3"
+    if mid.startswith("mae"):
+        return "mae"
+    if mid.startswith("deit3"):
+        return "deit3"
+    if mid.startswith("augreg"):
+        return "augreg"
+    if mid.startswith("openai_clip"):
+        return "openai_clip"
+    if mid.startswith("openclip") or mid.startswith("open_clip"):
+        return "openclip"
+    if mid.startswith("metaclip"):
+        return "metaclip"
+    if mid.startswith("siglip"):
+        return "siglip"
+    if mid.startswith("pe_core"):
+        return "pe_core"
+    return mid.split("_")[0]
+
+
+def compute_vif(X: np.ndarray, col_names: list[str]) -> dict[str, Any]:
+    """Compute exact Variance Inflation Factors VIF_j = 1 / (1 - R_j^2) for predictors X (n x p).
+
+    Flags severe collinearity (VIF > 10.0) per Guide §10.3. Exact rank deficiency yields VIF = inf.
+    """
+    X_arr = np.asarray(X, dtype=np.float64)
+    if X_arr.ndim != 2:
+        raise ValueError(f"Expected 2D array X, got shape {X_arr.shape}")
+    n, p = X_arr.shape
+    if len(col_names) != p:
+        raise ValueError(f"col_names length {len(col_names)} != X.shape[1] {p}")
+    if p == 0:
+        return {"vif": {}, "max_vif": 0.0, "high_vif_gt10": [], "design_rank": 0}
+    if p == 1:
+        return {"vif": {col_names[0]: 1.0}, "max_vif": 1.0, "high_vif_gt10": [], "design_rank": 1}
+
+    Xc = X_arr - X_arr.mean(axis=0, keepdims=True)
+    vifs: dict[str, float] = {}
+    high_gt10: list[str] = []
+    for j, name in enumerate(col_names):
+        yj = Xc[:, j]
+        ss_tot = float(np.sum(yj ** 2))
+        if ss_tot <= 1e-18:
+            vifs[name] = float("inf")
+            high_gt10.append(name)
+            continue
+        others = np.delete(Xc, j, axis=1)
+        coef, _, _, _ = np.linalg.lstsq(others, yj, rcond=None)
+        ss_res = float(np.sum((yj - others @ coef) ** 2))
+        r2_j = 1.0 - ss_res / ss_tot
+        if (1.0 - r2_j) <= 1e-12:
+            val = float("inf")
+        else:
+            val = float(1.0 / (1.0 - r2_j))
+        vifs[name] = round(val, 4) if np.isfinite(val) else float("inf")
+        if not np.isfinite(val) or val > 10.0:
+            high_gt10.append(name)
+
+    finite_vals = [v for v in vifs.values() if np.isfinite(v)]
+    max_vif = float("inf") if len(finite_vals) < len(vifs) else (max(finite_vals) if finite_vals else 0.0)
+    return {
+        "vif": vifs,
+        "max_vif": round(max_vif, 4) if np.isfinite(max_vif) else float("inf"),
+        "high_vif_gt10": high_gt10,
+        "design_rank": int(np.linalg.matrix_rank(Xc)),
+        "n_predictors": p,
+    }
+
+
+def fit_multilayer_confound_lmm(
+    panel_rows: list[dict[str, Any]],
+    *,
+    outcome_key: str,
+    predictor_cols: list[str] | None = None,
+    include_recon: bool = False,
+) -> dict[str, Any]:
+    """Guide §10.3 multi-layer REML LMM confound regression with (1 | model_family) + (1 | model_id):
+
+        Y_{m,l} ~ objective_family + log10(params) + layer_frac + patch_size
+                  + log10(pretrain_images_m) + log10(epochs) + has_registers
+                  + (1 | model_family) + (1 | model_id)
+
+    Note: Under the matched 14x14 protocol, eval_resolution = 14 * patch_size is exact linear
+    collinearity (VIF = inf); callers can inspect both full-design VIF and pruned-design LMM.
+    Returns exact REML fixed effects, SEs, family-level conservative t/p values, VIFs,
+    and Nakagawa-Schielzeth marginal/conditional R^2.
+    """
+    rows = [
+        r for r in panel_rows
+        if r.get(outcome_key) is not None
+        and np.isfinite(float(r[outcome_key]))
+        and (include_recon or r.get("group") != "reconstruction")
+    ]
+    if len(rows) < 6:
+        return {"status": "INSUFFICIENT_ROWS", "n_obs": len(rows), "outcome": outcome_key}
+
+    default_cols = [
+        "is_label_text",
+        "log10_params",
+        "layer_frac",
+        "patch_size",
+        "log10_pretrain_images_m",
+        "log10_epochs",
+        "has_registers",
+    ]
+    if include_recon:
+        default_cols.insert(1, "is_recon")
+    cols = list(predictor_cols) if predictor_cols is not None else default_cols
+
+    active_cols = [c for c in cols if float(np.std([float(r[c]) for r in rows])) > 1e-12]
+    X_raw = np.column_stack([[float(r[c]) for r in rows] for c in active_cols])
+    y = np.array([float(r[outcome_key]) for r in rows], dtype=np.float64)
+
+    vif_info = compute_vif(X_raw, active_cols)
+
+    # Standardize continuous covariates (keep binary indicators unscaled for interpretable betas)
+    binary_cols = {"is_label_text", "is_recon", "has_registers"}
+    X_mod = X_raw.copy()
+    col_scales: dict[str, dict[str, float]] = {}
+    for j, c in enumerate(active_cols):
+        mu = float(X_raw[:, j].mean())
+        sd = float(X_raw[:, j].std())
+        if c not in binary_cols and sd > 1e-12:
+            X_mod[:, j] = (X_raw[:, j] - mu) / sd
+            col_scales[c] = {"mean": round(mu, 4), "sd": round(sd, 4), "standardized": True}
+        else:
+            col_scales[c] = {"mean": round(mu, 4), "sd": round(sd, 4), "standardized": False}
+
+    X_design = np.column_stack([np.ones(len(rows), dtype=np.float64), X_mod])
+    design_names = ["intercept"] + active_cols
+
+    fam_names = sorted({str(r["model_family"]) for r in rows})
+    mod_names = sorted({str(r["model_id"]) for r in rows})
+    fam_map = {k: i for i, k in enumerate(fam_names)}
+    mod_map = {k: i for i, k in enumerate(mod_names)}
+    fam_idx = np.array([fam_map[str(r["model_family"])] for r in rows], dtype=np.int64)
+    mod_idx = np.array([mod_map[str(r["model_id"])] for r in rows], dtype=np.int64)
+
+    # Exact REML for (1 | model_family) + (1 | model_id)
+    lmm = fit_crossed_reml_lmm(y, X_design, fam_idx, mod_idx, col_names=design_names)
+
+    # Nakagawa & Schielzeth (2013) marginal & conditional R^2
+    beta_vec = np.array([lmm["beta"][nm] for nm in design_names], dtype=np.float64)
+    var_fixed = float(np.var(X_design @ beta_vec))
+    var_fam = float(lmm["sigma2_model"])
+    var_mod = float(lmm["sigma2_image"])
+    var_res = float(lmm["sigma2_e"])
+    var_tot = max(var_fixed + var_fam + var_mod + var_res, 1e-18)
+    r2_marginal = var_fixed / var_tot
+    r2_conditional = (var_fixed + var_fam + var_mod) / var_tot
+
+    n_families = len(fam_names)
+    n_models = len(mod_names)
+    df_model_level = max(n_models - len(active_cols) - 1, 1)
+    df_family_conservative = max(n_families - 2, 1)
+
+    coefs_table: dict[str, dict[str, Any]] = {}
+    for nm in design_names:
+        b = float(lmm["beta"][nm])
+        se = float(lmm["se"][nm])
+        t_val = b / max(se, 1e-12)
+        p_wald = float(2.0 * stats.norm.sf(abs(t_val)))
+        # Conservative t-test df: family-level for between-family objective term, model-level for others
+        df_use = df_family_conservative if nm in ("is_label_text", "is_recon") else (
+            max(len(rows) - len(design_names), 1) if nm == "layer_frac" else df_model_level
+        )
+        p_t = float(2.0 * stats.t.sf(abs(t_val), df=df_use))
+        t_crit = float(stats.t.ppf(0.975, df=df_use))
+        coefs_table[nm] = {
+            "beta": round(b, 5),
+            "se": round(se, 5),
+            "t_stat": round(t_val, 3),
+            "df_conservative": int(df_use),
+            "p_t_conservative": round(p_t, 6),
+            "p_wald_z": round(p_wald, 6),
+            "ci95_t": [round(b - t_crit * se, 5), round(b + t_crit * se, 5)],
+        }
+
+    return {
+        "status": "IDENTIFIABLE_REML_LMM" if (vif_info["design_rank"] == len(active_cols) and n_models > len(active_cols) + 2) else "RANK_DEFICIENT_OR_UNDERPOWERED",
+        "outcome": outcome_key,
+        "n_obs": len(rows),
+        "n_models": n_models,
+        "n_families": n_families,
+        "families": fam_names,
+        "predictors": active_cols,
+        "predictor_scaling": col_scales,
+        "vif": vif_info,
+        "variance_components": {
+            "sigma2_family": round(var_fam, 6),
+            "sigma2_model": round(var_mod, 6),
+            "sigma2_residual": round(var_res, 6),
+            "r2_marginal": round(r2_marginal, 4),
+            "r2_conditional": round(r2_conditional, 4),
+        },
+        "fixed_effects": coefs_table,
     }

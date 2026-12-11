@@ -522,7 +522,9 @@ def run_track2_grid14(
             betas_b = (logits.mean(dim=-2, keepdim=True) - mu).squeeze(-2).float()
             m_ralr = (betas_b * wh_b.to(device).unsqueeze(-1)).sum(dim=1)
         else:
-            m_ralr = m_noout
+            m_ralr = R.compute_ralr_low_batch(
+                ca_ls_b, wh_b, pn_b, kp_b, seed=seed,
+            ).to(device)
 
         raw_dict = {
             "cls_last": m_last,

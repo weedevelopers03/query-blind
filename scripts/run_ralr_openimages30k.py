@@ -314,7 +314,9 @@ def run_one_model_openimages(
         if branch == "HIGH":
             m_ralr = (betas_ls[st:en].to(device) * wh_ls[st:en].to(device).unsqueeze(-1)).sum(dim=1)
         else:
-            m_ralr = m_noout
+            m_ralr = R.compute_ralr_low_batch(
+                ca_ls[st:en], wh_ls[st:en], pn_ls[st:en], kp_ls[st:en], seed=seed,
+            ).to(device)
 
         raw_dict = {
             "cls_last": m_last,

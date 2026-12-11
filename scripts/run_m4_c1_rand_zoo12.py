@@ -60,7 +60,7 @@ def main(argv=None):
     if idx_file.exists():
         r3_patch_idx = np.load(idx_file)
     else:
-        r3_patch_idx = sim_mod.sample_r3_patch_indices(n_img, n_patches=196, n_sample=args.r3_patches, seed=0)
+        r3_patch_idx = sim_mod.sample_r3_patch_indices(n_img, n_patches=196, patches_per_image=args.r3_patches, seed=0)
 
     cache_dir = Path(args.m4_dir) / "feature_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)

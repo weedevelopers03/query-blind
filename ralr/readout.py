@@ -8,9 +8,11 @@ Zero-parameter, label-free readout and its mandatory baselines:
          branch = "HIGH" if QII_S4(l*) >= tau_q else "LOW".
 - Per-image readout (Steps 6-9):
     * HIGH branch: head-weighted query-free key-effect map beta_i(l*, h) (from M2).
-    * LOW branch : Step-7 shortcut token detection
+    * LOW branch : Step-7 shortcut token detection (default shortcut_rule="bg_high";
+                   see docs/osf_preregistration.md §4.1 and detect_shortcut_tokens):
                      shortcut = {i: norm_i > median + 5*MAD}
-                                U {i: c_i > q90(c) AND keyaff_i < q30(keyaff)}
+                                U {i: c_i > q90(c) AND keyaff_i > q70(keyaff)}
+                   (with ablation shortcut_rule="guide_literal" using keyaff_i < q30(keyaff)),
                    where keyaff_i = cosine(k_i, centroid of largest k-means cluster, k=2, 10 restarts, seed=0),
                    zero [CLS] attention to shortcut tokens, renormalize per head, head-weighted sum.
     * Bilinear upsample (G, G) -> (target_size, target_size) and min-max normalize to [0, 1].
@@ -404,3 +406,58 @@ def compute_ralr_maps_single_image(
         "largest_is_lower_attn": sdiag["largest_is_lower_attn"],
     }
     return maps, diag
+
+
+def compute_ralr_low_batch(
+    cls_attn_lstar: torch.Tensor,      # (B, H, N)
+    head_weights_lstar: torch.Tensor,  # (B, H)
+    patch_norms_lstar: torch.Tensor,   # (B, N)
+    k_patch_lstar: torch.Tensor,       # (B, H, N, d_h)
+    *,
+    patch_contrib_lstar: torch.Tensor | None = None,  # (B, N) Kobayashi c_i; falls back to w_h-weighted attn proxy
+    shortcut_rule: str = "bg_high",
+    seed: int = 0,
+) -> torch.Tensor:
+    """Batch Step-7 RALR LOW-branch readout (k-means k=2 shortcut masking + per-head renorm + w_h weighting).
+
+    Matches compute_ralr_maps_single_image's LOW branch so large-scale streaming runners never
+    silently degrade to unweighted OUT-only masking if a checkpoint routes to branch == 'LOW'.
+    Returns (B, N) float32 tensor on cls_attn_lstar.device.
+    """
+    dev = cls_attn_lstar.device
+    ca_np = cls_attn_lstar.detach().float().cpu().numpy()       # (B, H, N)
+    wh_np = head_weights_lstar.detach().float().cpu().numpy()   # (B, H)
+    pn_np = patch_norms_lstar.detach().float().cpu().numpy()    # (B, N)
+    kp_np = k_patch_lstar.detach().float().cpu().numpy()        # (B, H, N, d_h)
+    c_np = (
+        patch_contrib_lstar.detach().float().cpu().numpy()
+        if patch_contrib_lstar is not None
+        else None
+    )
+    B, H, N = ca_np.shape
+    out = np.empty((B, N), dtype=np.float32)
+
+    for b in range(B):
+        w = wh_np[b].astype(np.float64)
+        w_sum = float(w.sum())
+        w_norm = w / w_sum if w_sum > 1e-12 else np.full(H, 1.0 / H, dtype=np.float64)
+        raw_cls = ca_np[b].mean(axis=0)
+        contrib = c_np[b] if c_np is not None else (ca_np[b] * w_norm[:, None]).sum(axis=0)
+        k_concat = np.transpose(kp_np[b], (1, 0, 2)).reshape(N, -1)
+        sdiag = detect_shortcut_tokens(
+            pn_np[b],
+            contrib,
+            k_concat,
+            cls_patch_attn=raw_cls,
+            shortcut_rule=shortcut_rule,
+            seed=seed,
+        )
+        smask = sdiag["shortcut_mask"]
+        attn_low = ca_np[b].astype(np.float64).copy()
+        if np.any(smask) and not np.all(smask):
+            attn_low[:, smask] = 0.0
+            row_s = attn_low.sum(axis=1, keepdims=True)
+            attn_low = np.where(row_s > 1e-12, attn_low / np.maximum(row_s, 1e-12), ca_np[b].astype(np.float64))
+        out[b] = (attn_low * w_norm[:, None]).sum(axis=0).astype(np.float32)
+
+    return torch.from_numpy(out).to(dev)

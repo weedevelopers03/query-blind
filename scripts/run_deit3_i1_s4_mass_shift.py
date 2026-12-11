@@ -166,8 +166,8 @@ def analyze_attention_mass_shift(
         d_auc = auc_s4_mean_img - auc_true
         da_m, da_lo, da_hi = bootstrap_ci(d_auc, seed=seed)
         auc_info = {
-            "clean_box_auc": round(float(auc_true.mean()), 4),
-            "s4_box_auc": round(float(auc_s4_mean_img.mean()), 4),
+            "clean_box_auc": round(float(np.nanmean(auc_true)), 4),
+            "s4_box_auc": round(float(np.nanmean(auc_s4_mean_img)), 4),
             "delta_box_auc": round(float(da_m), 4),
             "delta_box_auc_ci95": [round(float(da_lo), 4), round(float(da_hi), 4)],
         }
