@@ -219,6 +219,7 @@ def run_one_model(
     batch_size: int = 32,
     seeds: tuple[int, ...] = (0, 1, 2, 3, 4),
     k_pca: int = 32,
+    surrogate_mode: str = "i1_protocol",
     smoke_random: bool = False,
 ) -> dict:
     t0 = time.perf_counter()
@@ -330,7 +331,7 @@ def run_one_model(
     # Evaluate S4 surrogate queries across 5 seeds using exact same head weights w_h
     a_s4_seeds = []
     for sd in seeds:
-        q_s4 = sample_surrogate_queries_batch("S4", q_g_all, pca, seed=sd)  # (I, H, d_h)
+        q_s4 = sample_surrogate_queries_batch("S4", q_g_all, pca, seed=sd, mode=surrogate_mode)  # (I, H, d_h)
         q_s4_t = torch.from_numpy(q_s4)
         a_s4_chunks = []
         for start in range(0, n_img, batch_size):
@@ -353,6 +354,7 @@ def run_one_model(
     )
     res["model_id"] = model_id
     res["layer"] = int(last_l)
+    res["surrogate_mode"] = surrogate_mode
     res["elapsed_sec"] = round(time.perf_counter() - t0, 2)
     return res
 
@@ -392,6 +394,7 @@ def main(argv=None):
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--weights_cache_dir", default=str(Path.home() / ".cache" / "queryblind_weights"))
     ap.add_argument("--resume", action="store_true", help="Reuse completed per-model JSONs in out_dir/per_model")
+    ap.add_argument("--surrogate_mode", choices=["i1_protocol", "m1_exact"], default="i1_protocol", help="S4 surrogate definition: i1_protocol (PCA-Gaussian) or m1_exact (Haar rotation)")
     ap.add_argument("--smoke_random", action="store_true")
     args = ap.parse_args(argv)
 
@@ -419,24 +422,26 @@ def main(argv=None):
             print(f"[A2] Resuming cached result for {mid}", flush=True)
             results[mid] = json.loads(ckpt_path.read_text(encoding="utf-8"))
             continue
-        print(f"[A2] Running {mid} on {len(samples)} images (device={device})...", flush=True)
+        print(f"[A2] Running {mid} on {len(samples)} images (device={device}, mode={args.surrogate_mode})...", flush=True)
         res_m = run_one_model(
             mid, samples, device, Path(args.weights_cache_dir),
-            batch_size=args.batch_size, smoke_random=args.smoke_random,
+            batch_size=args.batch_size, surrogate_mode=args.surrogate_mode,
+            smoke_random=args.smoke_random,
         )
         results[mid] = res_m
         tmp_c = ckpt_path.with_suffix(".json.tmp")
-        tmp_c.write_text(json.dumps(res_m, indent=2), encoding="utf-8")
+        tmp_c.write_text(json.dumps(res_m, indent=2, allow_nan=False), encoding="utf-8")
         tmp_c.replace(ckpt_path)
 
     payload = {
         "git_sha": _git_sha(),
         "dataset": "imagenet_1k",
         "n_images": len(samples),
+        "surrogate_mode": args.surrogate_mode,
         "models": results,
     }
     tmp_j = out_dir / "deit3_i1_s4_mass_shift.json.tmp"
-    tmp_j.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    tmp_j.write_text(json.dumps(payload, indent=2, allow_nan=False), encoding="utf-8")
     tmp_j.replace(out_dir / "deit3_i1_s4_mass_shift.json")
     md = format_markdown(results)
     tmp_m = out_dir / "summary_deit3_i1_s4_mass_shift.md.tmp"
@@ -444,7 +449,7 @@ def main(argv=None):
     tmp_m.replace(out_dir / "summary_deit3_i1_s4_mass_shift.md")
     print("\n" + md, flush=True)
     print("=== COPY THIS JSON BACK ===")
-    print(json.dumps(payload, indent=2))
+    print(json.dumps(payload, indent=2, allow_nan=False))
     return payload
 
 
