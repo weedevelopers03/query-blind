@@ -182,18 +182,22 @@ def verify_checkpoint_correctness(
             raise RuntimeError(f"Guide §1.3 Test 1+2 FAILED (map_head): end-to-end err={upd_err:.2e} >= {tol}")
         real_attn = None  # already verified above
     elif adapter.family == "dinov3_hf":
-        out_hf = model(x, output_attentions=True, output_hidden_states=True)
+        layers_mod = model.model.layer if hasattr(model, "model") and hasattr(model.model, "layer") else model.layer
+        layer = layers_mod[l_mid]
+        ls1_cap = {}
+        h_ls1 = layer.layer_scale1.register_forward_hook(lambda _m, _i, o: ls1_cap.setdefault("upd", o.detach()))
+        try:
+            out_hf = model(x, output_attentions=True, output_hidden_states=True)
+        finally:
+            h_ls1.remove()
         real_attn = out_hf.attentions[l_mid]
         q_p, k_p, _ = adapter.get_qkv(model, x, l_mid)
-        scaling = float(model.model.layer[l_mid].attention.scaling)
+        scaling = float(layer.attention.scaling)
         ours_attn = attn_probs(q_p, k_p, scaling)
         attn_err = float((ours_attn.float() - real_attn.float()).abs().max().item())
         if attn_err >= tol:
             raise RuntimeError(f"Guide §1.3 Test 1 FAILED (dinov3_hf post-RoPE): attention err={attn_err:.2e} >= {tol}")
-        layer = model.model.layer[l_mid]
-        pos_emb = model.rope_embeddings(x)
-        attn_out, _ = layer.attention(layer.norm1(out_hf.hidden_states[l_mid]), position_embeddings=pos_emb)
-        real_upd = layer.layer_scale1(attn_out)[:, 0]
+        real_upd = ls1_cap["upd"][:, 0]
         ours_upd = adapter.global_update(model, x, l_mid)
         upd_err = float((ours_upd.float() - real_upd.float()).abs().max().item())
         if upd_err >= tol:
@@ -228,7 +232,8 @@ def verify_checkpoint_correctness(
             pe_out = pe_out.reshape(1, gh * gw, -1)
         patch_energy = (pe_out - model.patch_embed(torch.zeros_like(img_sq)).reshape(1, gh * gw, -1)).norm(dim=-1)[0]
     elif adapter.family == "dinov3_hf":
-        pe = model.embeddings.patch_embeddings
+        emb = model.embeddings if hasattr(model, "embeddings") else model.model.embeddings
+        pe = emb.patch_embeddings
         pe_out = pe(img_sq).flatten(2).transpose(1, 2)
         pe_zero = pe(torch.zeros_like(img_sq)).flatten(2).transpose(1, 2)
         patch_energy = (pe_out - pe_zero).norm(dim=-1)[0]
@@ -510,11 +515,12 @@ def extract_batch_core(
             call_n["n"] += 1
             return q_o, k_o
 
+        layers_mod = model.model.layer if hasattr(model, "model") and hasattr(model.model, "layer") else model.layer
         handles = []
         for l in layers:
             def _make_vhook(li: int):
                 return lambda _m, _i, o: v_cap.setdefault(li, o.detach())
-            handles.append(model.model.layer[l].attention.v_proj.register_forward_hook(_make_vhook(l)))
+            handles.append(layers_mod[l].attention.v_proj.register_forward_hook(_make_vhook(l)))
 
         _dinov3_mod.apply_rotary_pos_emb = _wrap_rope
         try:
@@ -525,7 +531,7 @@ def extract_batch_core(
                 h.remove()
 
         for l in layers:
-            layer_mod = model.model.layer[l]
+            layer_mod = layers_mod[l]
             q, k = qk_cap[l]
             v_raw = v_cap[l]
             T = v_raw.shape[1]
