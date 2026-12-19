@@ -282,6 +282,44 @@ def analyze_dataset(name: str, report_path: Path, registry: dict[str, dict[str, 
     delta_y = np.array([r["delta_box_auc_ralr"] for r in non_mae_models], dtype=np.float64)
     floor_raiser = _bca_slope(clean_x, delta_y, n_boot=n_boot, seed=3)
 
+    # 5. Within-scale ImageNet-1K-only sensitivity check (Set A, non-MAE: fixed pretrain_data=IN1k, patch=16, reg=0)
+    in1k_panel = [r for r in non_mae_panel if r["set"] == "A"]
+    in1k_models = [r for r in non_mae_models if r["set"] == "A"]
+    within_in1k: dict[str, Any] = {
+        "n_models": len(in1k_models),
+        "n_panel_obs": len(in1k_panel),
+        "models": [r["model_id"] for r in in1k_models],
+    }
+    if len(in1k_models) >= 4:
+        in1k_cols = ["is_label_text", "log10_params", "layer_frac", "log10_samples_seen_m"]
+        in1k_nocomp_cols = ["is_label_text", "log10_params", "layer_frac"]
+        X_in1k = np.column_stack([[r[c] for r in in1k_panel] for c in in1k_cols])
+        within_in1k["vif_with_compute"] = C.compute_vif(X_in1k, in1k_cols)
+        within_in1k["lmm_with_compute"] = {
+            ok: C.fit_multilayer_confound_lmm(in1k_panel, outcome_key=ok, predictor_cols=in1k_cols, include_recon=False)
+            for ok in ("box_auc_attn", "out_attn_mass_mean", "share_out", "bss_norm")
+        }
+        within_in1k["lmm_no_compute"] = {
+            ok: C.fit_multilayer_confound_lmm(in1k_panel, outcome_key=ok, predictor_cols=in1k_nocomp_cols, include_recon=False)
+            for ok in ("box_auc_attn", "out_attn_mass_mean", "share_out", "bss_norm")
+        }
+        # Exact 800-epoch matched-compute contrast (1.024B samples seen)
+        ep800 = [r for r in in1k_panel if abs((10.0 ** r["log10_epochs"]) - 800.0) < 1.0]
+        ep800_summary = {"n_rows": len(ep800), "models": sorted(set(r["model_id"] for r in ep800))}
+        for ok in ("box_auc_attn", "out_attn_mass_mean", "share_out"):
+            ssl_v = np.array([r[ok] for r in ep800 if r["group"] == "SSL"], dtype=np.float64)
+            sup_v = np.array([r[ok] for r in ep800 if r["group"] == "label+text"], dtype=np.float64)
+            if ssl_v.size and sup_v.size:
+                mwu = sp_stats.mannwhitneyu(ssl_v, sup_v, alternative="two-sided")
+                ep800_summary[ok] = {
+                    "ssl_mean": round(float(ssl_v.mean()), 4),
+                    "label_mean": round(float(sup_v.mean()), 4),
+                    "diff_label_minus_ssl": round(float(sup_v.mean() - ssl_v.mean()), 4),
+                    "mann_whitney_u": float(mwu.statistic),
+                    "mann_whitney_p": float(mwu.pvalue),
+                }
+        within_in1k["exact_800ep_matched_compute"] = ep800_summary
+
     return {
         "dataset": name,
         "source_json": str(report_path),
@@ -293,6 +331,7 @@ def analyze_dataset(name: str, report_path: Path, registry: dict[str, dict[str, 
         "vif_audit": vif_audit,
         "multilayer_lmm": lmm_results,
         "multilayer_lmm_vif_lt10": lmm_vif_clean,
+        "within_scale_in1k": within_in1k,
         "lstar_bca_contrasts": bca_contrasts,
         "ralr_floor_raiser_bca": floor_raiser,
     }
@@ -349,6 +388,22 @@ def render_markdown(results: dict[str, Any]) -> str:
             f"\n**RALR Floor-Raiser Slope (n={fr['n']} non-MAE):** slope = `{fr['slope']:+.4f}` "
             f"(BCa 95% CI `[{fr['ci95_bca'][0]:+.4f}, {fr['ci95_bca'][1]:+.4f}]`, R² = `{fr['r_squared']:.4f}`, p = `{fr['p_value']:.4g}`)\n"
         )
+
+        ws = ds.get("within_scale_in1k", {})
+        if "lmm_with_compute" in ws:
+            lines.append(f"\n### Within-Scale ImageNet-1K-Only Check (Set A, non-MAE: n={ws['n_models']} models, {ws['n_panel_obs']} rows, max VIF={ws['vif_with_compute']['max_vif']})\n")
+            lines.append("| Outcome | β(Label vs SSL) | SE | t (df=2) | p_t | p_Wald | 95% CI | 800-ep Exact Match (SSL vs Label, MWU p) |")
+            lines.append("|---|---:|---:|---:|---:|---:|---|---|")
+            ep800 = ws.get("exact_800ep_matched_compute", {})
+            for ok, lmm in ws["lmm_with_compute"].items():
+                fe = lmm["fixed_effects"]["is_label_text"]
+                e = ep800.get(ok)
+                ep_str = f"{e['ssl_mean']:.4f} vs {e['label_mean']:.4f} (p={e['mann_whitney_p']:.4g})" if e else "—"
+                lines.append(
+                    f"| `{ok}` | {fe['beta']:+.4f} | {fe['se']:.4f} | {fe['t_stat']:+.2f} | {fe['p_t_conservative']:.4g} | {fe['p_wald_z']:.4g} | "
+                    f"[{fe['ci95_t'][0]:+.4f}, {fe['ci95_t'][1]:+.4f}] | {ep_str} |"
+                )
+            lines.append("")
     return "\n".join(lines)
 
 

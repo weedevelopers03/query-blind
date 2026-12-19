@@ -66,6 +66,17 @@ EXTENDED_A2_MODELS = (
     "metaclip_vitb16",
     "dino_vits16",
 )
+EXTENDED_A2_9_MODELS = (
+    "deit3_small_patch16_224",
+    "deit3_small_patch16_224_in21k",
+    "augreg_vits16_in21k",
+    "augreg_vitb16_in21k",
+    "openai_clip_vitb16",
+    "openclip_vitb16",
+    "metaclip_vitb16",
+    "dfn_clip_vitb16",
+    "dino_vits16",
+)
 
 
 def analyze_attention_mass_shift(
@@ -412,6 +423,8 @@ def main(argv=None):
         samples = samples[: args.limit]
     if args.models.strip().lower() == "extended_a2":
         model_ids = list(EXTENDED_A2_MODELS)
+    elif args.models.strip().lower() == "extended_a2_9":
+        model_ids = list(EXTENDED_A2_9_MODELS)
     else:
         model_ids = [m.strip() for m in args.models.split(",") if m.strip()]
 

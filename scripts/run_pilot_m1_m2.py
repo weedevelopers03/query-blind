@@ -181,6 +181,32 @@ EXPANSION12_SPECS = {
 
 ZOO24_SPECS = {**ZOO12_SPECS, **EXPANSION12_SPECS}
 
+# ICML Expansion: 4th CLIP checkpoint (Apple DFN-2B) + modern 2025 backbones (SigLIP 2 MAP-head & DINOv3 RoPE)
+ICML_EXPANSION_SPECS = {
+    "dfn_clip_vitb16": dict(
+        family="timm_vit", arch="vit_base_patch16_clip_224.dfn2b", patch_size=16, loader="timm",
+    ),
+    "siglip2_vitb16": dict(
+        family="map_head", arch="vit_base_patch16_siglip_224.v2_webli", patch_size=16, loader="timm_map_head",
+    ),
+    "dinov3_vits16": dict(
+        family="dinov3_hf",
+        hf_id="facebook/dinov3-vits16-pretrain-lvd1689m",
+        patch_size=16,
+        loader="dinov3_hf",
+        norm_override=(IMAGENET_MEAN, IMAGENET_STD),
+    ),
+    "dinov3_vitb16": dict(
+        family="dinov3_hf",
+        hf_id="facebook/dinov3-vitb16-pretrain-lvd1689m",
+        patch_size=16,
+        loader="dinov3_hf",
+        norm_override=(IMAGENET_MEAN, IMAGENET_STD),
+    ),
+}
+
+ALL_MODEL_SPECS = {**ZOO24_SPECS, **ICML_EXPANSION_SPECS}
+
 CLASSIFIER_MODEL_IDS = frozenset({
     "deit3_small_patch16_224",
     "deit3_small_patch16_224_in21k",
@@ -193,7 +219,7 @@ CLASSIFIER_MODEL_IDS = frozenset({
 
 
 def resolve_model_ids(models_arg: str) -> list[str]:
-    """Resolve --models selector ('all'->Pilot-8, 'expansion4', 'zoo12', 'expansion12', 'zoo24', or comma list)."""
+    """Resolve --models selector ('all'->Pilot-8, 'expansion4', 'zoo12', 'expansion12', 'zoo24', 'icml_expansion', or comma list)."""
     key = models_arg.strip()
     if key == "all":
         return list(PILOT8_SPECS.keys())
@@ -205,10 +231,12 @@ def resolve_model_ids(models_arg: str) -> list[str]:
         return list(EXPANSION12_SPECS.keys())
     if key == "zoo24":
         return list(ZOO24_SPECS.keys())
+    if key == "icml_expansion":
+        return list(ICML_EXPANSION_SPECS.keys())
     mids = [m.strip() for m in key.split(",") if m.strip()]
-    unknown = [m for m in mids if m not in ZOO24_SPECS]
+    unknown = [m for m in mids if m not in ALL_MODEL_SPECS]
     if unknown:
-        raise ValueError(f"Unknown model_id(s): {unknown}. Available: {list(ZOO24_SPECS.keys())}")
+        raise ValueError(f"Unknown model_id(s): {unknown}. Available: {list(ALL_MODEL_SPECS.keys())}")
     return mids
 
 
@@ -266,7 +294,7 @@ def load_pilot_model(
     """Load one pilot-8 model + adapter + exact per-model normalization (mean, std) + target_size."""
     import timm
 
-    spec = ZOO24_SPECS[model_id]
+    spec = ALL_MODEL_SPECS[model_id]
     target_size = target_size_for_patch_size(spec["patch_size"])
     loader = spec["loader"]
 
@@ -279,6 +307,39 @@ def load_pilot_model(
         adapter = OpenCLIPViTAdapter()
         adapter.prepare(model)
         mean, std = get_model_norm_stats(model, "open_clip_vit", openclip_preprocess=preprocess)
+        return adapter, model.to(device), mean, std, target_size
+
+    if loader == "timm_map_head":
+        from adapters.map_head import MapHeadAdapter
+
+        extra_kw = {} if keep_head else {"num_classes": 0}
+        extra_kw.update(spec.get("model_kwargs", {}))
+        model = timm.create_model(spec["arch"], pretrained=not smoke_random, **extra_kw)
+        adapter = MapHeadAdapter()
+        adapter.prepare(model)
+        mean, std = get_model_norm_stats(model, "map_head")
+        return adapter, model.to(device), mean, std, target_size
+
+    if loader == "dinov3_hf":
+        from adapters.dinov3_hf import Dinov3HFAdapter
+        from transformers import DINOv3ViTConfig, DINOv3ViTModel
+
+        if smoke_random:
+            cfg = DINOv3ViTConfig(
+                image_size=target_size,
+                patch_size=spec["patch_size"],
+                hidden_size=192,
+                intermediate_size=512,
+                num_hidden_layers=6,
+                num_attention_heads=6,
+                num_register_tokens=4,
+            )
+            model = DINOv3ViTModel(cfg)
+        else:
+            model = DINOv3ViTModel.from_pretrained(spec["hf_id"])
+        adapter = Dinov3HFAdapter()
+        adapter.prepare(model)
+        mean, std = spec.get("norm_override", (IMAGENET_MEAN, IMAGENET_STD))
         return adapter, model.to(device), mean, std, target_size
 
     extra_kw = {} if keep_head else {"num_classes": 0}

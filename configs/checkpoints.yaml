@@ -256,6 +256,7 @@
   objective: self_distillation  # + Gram anchoring, DINOv3's own addition over v2
   arch: ViT-S/16
   params_m: 21
+  depth: 12
   pretrain_data: LVD-1689M
   pretrain_images_m: 1689
   registers: 4
@@ -268,6 +269,7 @@
   objective: self_distillation
   arch: ViT-B/16
   params_m: 86
+  depth: 12
   pretrain_data: LVD-1689M
   pretrain_images_m: 1689
   registers: 4
@@ -363,13 +365,15 @@
 # ---------------------------------------------------------------------------------------- Set F
 # Modern image-text. Isolates: generality to 2025 encoders.
 - id: siglip2_vitb16
-  source: "hf-hub:timm/ViT-B-16-SigLIP2 (open_clip)"
+  source: "timm/vit_base_patch16_siglip_224.v2_webli"
   objective: image_text_contrastive
-  arch: ViT-B/16
+  arch: ViT-B/16 (MAP head)
   params_m: 86
+  depth: 12
+  registers: 0
   pretrain_data: WebLI
   native_res: 224
-  license: Apache-2.0  # confirmed on the sibling SigLIP (v1) timm cards; SigLIP2's own tag not separately re-checked
+  license: Apache-2.0
   set: F
   verify: true
 
@@ -626,6 +630,21 @@
   native_res: 224
   license: CC-BY-NC-4.0
   set: C
+
+# ------------------------------------------------------------------------ ICML Expansion (4th CLIP + Modern 2025 ViTs)
+- id: dfn_clip_vitb16
+  source: timm/vit_base_patch16_clip_224.dfn2b
+  objective: image_text_contrastive
+  arch: ViT-B/16
+  params_m: 86.2
+  depth: 12
+  pretrain_data: DFN-2B (Apple Data Filtering Networks)
+  pretrain_images_m: 2000
+  epochs: 6.4  # Fang et al. (ICLR 2024, DFN-2B ViT-B/16): 12.8B seen / 2.0B pool = 6.4 eff. epochs
+  registers: 0
+  native_res: 224
+  license: Apache-2.0
+  set: F
 
 # ---------------------------------------------------------------------------- STILL MISSING
 # Nothing from the proposal's zoo table is fully unresearched anymore. What's left is narrower:

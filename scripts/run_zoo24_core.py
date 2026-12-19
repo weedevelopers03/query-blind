@@ -85,10 +85,22 @@ CORE_METHODS = (
 CORRECTNESS_TOL = 1e-4
 
 
+def _sanitize_rfc8259(obj):
+    if isinstance(obj, float):
+        if not np.isfinite(obj):
+            return None
+        return obj
+    if isinstance(obj, dict):
+        return {k: _sanitize_rfc8259(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_rfc8259(v) for v in obj]
+    return obj
+
+
 def _atomic_write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2))
+    tmp.write_text(json.dumps(_sanitize_rfc8259(payload), indent=2, allow_nan=False))
     os.replace(tmp, path)
 
 
@@ -157,19 +169,50 @@ def verify_checkpoint_correctness(
         real_attn = captured["p"]
         z = adapter.residual_in(model, x, l_mid)
         real_upd = blk.ls1(blk.attn(blk.norm1(z)))[:, adapter._cls(model)]
+    elif adapter.family == "map_head":
+        ap = model.attn_pool
+        l_probe = adapter.n_blocks(model)
+        z_final = adapter._patch_stream(model, x, l_probe)
+        ours_upd = adapter.global_update(model, x, l_probe)
+        ours_full = ours_upd + ap.mlp(ap.norm(ours_upd)) if ap.mlp is not None else ours_upd
+        real_full = ap(z_final)
+        upd_err = float((ours_full.float() - real_full.float()).abs().max().item())
+        attn_err = upd_err  # end-to-end MAP-head check verifies attention + value + proj simultaneously
+        if upd_err >= tol:
+            raise RuntimeError(f"Guide §1.3 Test 1+2 FAILED (map_head): end-to-end err={upd_err:.2e} >= {tol}")
+        real_attn = None  # already verified above
+    elif adapter.family == "dinov3_hf":
+        out_hf = model(x, output_attentions=True, output_hidden_states=True)
+        real_attn = out_hf.attentions[l_mid]
+        q_p, k_p, _ = adapter.get_qkv(model, x, l_mid)
+        scaling = float(model.model.layer[l_mid].attention.scaling)
+        ours_attn = attn_probs(q_p, k_p, scaling)
+        attn_err = float((ours_attn.float() - real_attn.float()).abs().max().item())
+        if attn_err >= tol:
+            raise RuntimeError(f"Guide §1.3 Test 1 FAILED (dinov3_hf post-RoPE): attention err={attn_err:.2e} >= {tol}")
+        layer = model.model.layer[l_mid]
+        pos_emb = model.rope_embeddings(x)
+        attn_out, _ = layer.attention(layer.norm1(out_hf.hidden_states[l_mid]), position_embeddings=pos_emb)
+        real_upd = layer.layer_scale1(attn_out)[:, 0]
+        ours_upd = adapter.global_update(model, x, l_mid)
+        upd_err = float((ours_upd.float() - real_upd.float()).abs().max().item())
+        if upd_err >= tol:
+            raise RuntimeError(f"Guide §1.3 Test 2 FAILED (dinov3_hf): global_update err={upd_err:.2e} >= {tol}")
+        real_attn = None  # already verified above
     else:
         raise NotImplementedError(f"Correctness gate not implemented for family {adapter.family!r}")
 
-    ours_attn = adapter.attention_probs(model, x, l_mid)
-    attn_err = float((ours_attn.float() - real_attn.float()).abs().max().item())
-    if attn_err >= tol:
-        raise RuntimeError(f"Guide §1.3 Test 1 FAILED: attention reconstruction err={attn_err:.2e} >= {tol}")
+    if real_attn is not None:
+        ours_attn = adapter.attention_probs(model, x, l_mid)
+        attn_err = float((ours_attn.float() - real_attn.float()).abs().max().item())
+        if attn_err >= tol:
+            raise RuntimeError(f"Guide §1.3 Test 1 FAILED: attention reconstruction err={attn_err:.2e} >= {tol}")
 
-    # Test 2: Attention-branch + LayerScale reconstruction (< 1e-4)
-    ours_upd = adapter.global_update(model, x, l_mid)
-    upd_err = float((ours_upd.float() - real_upd.float()).abs().max().item())
-    if upd_err >= tol:
-        raise RuntimeError(f"Guide §1.3 Test 2 FAILED: global_update reconstruction err={upd_err:.2e} >= {tol}")
+        # Test 2: Attention-branch + LayerScale reconstruction (< 1e-4)
+        ours_upd = adapter.global_update(model, x, l_mid)
+        upd_err = float((ours_upd.float() - real_upd.float()).abs().max().item())
+        if upd_err >= tol:
+            raise RuntimeError(f"Guide §1.3 Test 2 FAILED: global_update reconstruction err={upd_err:.2e} >= {tol}")
 
     # Test 3: Token layout bright-square check (catches row/col transposition)
     layout = adapter.token_layout(model, x) if adapter.family == "timm_vit" else adapter.token_layout(model)
@@ -179,11 +222,16 @@ def verify_checkpoint_correctness(
     img_sq = torch.zeros((1, 3, target_size, target_size), device=device)
     r0, c0 = 2, min(9, gw - 2)
     img_sq[:, :, r0 * ps : (r0 + 2) * ps, c0 * ps : (c0 + 2) * ps] = 10.0
-    if adapter.family == "timm_vit":
+    if adapter.family in ("timm_vit", "map_head"):
         pe_out = model.patch_embed(img_sq)
         if pe_out.ndim == 4:  # dynamic_img_size=True returns (B, H, W, C)
             pe_out = pe_out.reshape(1, gh * gw, -1)
         patch_energy = (pe_out - model.patch_embed(torch.zeros_like(img_sq)).reshape(1, gh * gw, -1)).norm(dim=-1)[0]
+    elif adapter.family == "dinov3_hf":
+        pe = model.embeddings.patch_embeddings
+        pe_out = pe(img_sq).flatten(2).transpose(1, 2)
+        pe_zero = pe(torch.zeros_like(img_sq)).flatten(2).transpose(1, 2)
+        patch_energy = (pe_out - pe_zero).norm(dim=-1)[0]
     else:
         vt = adapter._visual(model)
         pe_out = vt.conv1(img_sq).reshape(1, vt.conv1.out_channels, -1).permute(0, 2, 1)
@@ -372,6 +420,155 @@ def extract_batch_core(
                     "layout": layout,
                 }
             z = z_out
+        return out
+
+    if adapter.family == "map_head":
+        layout = adapter.token_layout(model)
+        patch_idx = layout["patch_idx"]
+        ap = model.attn_pool
+        n_blk = adapter.n_blocks(model)
+        z = model.patch_embed(x)
+        z = model._pos_embed(z)
+        z = model.patch_drop(z)
+        z = model.norm_pre(z)
+
+        B = x.shape[0]
+        q_lat = ap.q(ap.latent).reshape(1, ap.latent_len, ap.num_heads, ap.head_dim).transpose(1, 2)
+        q_g_fixed = ap.q_norm(q_lat)[:, :, 0, :].expand(B, -1, -1)  # (B, H, d_h)
+        W_O, _, gamma = get_output_proj_and_layerscale(adapter, model, n_blk - 1)
+        scale = float(ap.scale)
+
+        for l, blk in enumerate(model.blocks[: max_l + 1]):
+            z_out = blk(z)
+            if l in layer_set:
+                # Probe the post-block stream (with final model.norm at the last block, matching forward_features)
+                z_probe = model.norm(z_out) if l == n_blk - 1 else z_out
+                T = z_probe.shape[1]
+                kv = ap.kv(z_probe).reshape(B, T, 2, ap.num_heads, ap.head_dim).permute(2, 0, 3, 1, 4)
+                k, v = kv.unbind(0)
+                k = ap.k_norm(k)
+                q_p_all = ap.q(z_probe).reshape(B, T, ap.num_heads, ap.head_dim).transpose(1, 2)
+                q_p_all = ap.q_norm(q_p_all)
+
+                attn_row = attn_probs(q_g_fixed.unsqueeze(2), k, scale).squeeze(2)  # (B, H, T)
+                w_h = compute_head_weights(attn_row, v, W_O, gamma=gamma)
+                p_attn = patch_attention(q_g_fixed, k[:, :, patch_idx, :], scale)
+
+                c_all = routing.token_contributions(attn_row, v, W_O, gamma=gamma, return_vectors=False).float()
+                token_norms_all = z_out.float().norm(dim=-1)
+                x_g_in_norm = ap.latent.float().norm(dim=-1).squeeze(0).expand(B)
+                o = (attn_row.unsqueeze(2) @ v.float()).transpose(1, 2).reshape(B, 1, -1)
+                delta_g = ap.proj(o.to(v.dtype))[:, 0].float()
+                delta_g_norm = delta_g.norm(dim=-1)
+
+                p_norms_out = token_norms_all[:, patch_idx]
+                med = p_norms_out.median(dim=1, keepdim=True).values
+                mad = (p_norms_out - med).abs().median(dim=1, keepdim=True).values
+                out_mask = torch.where(mad > 0.0, p_norms_out > (med + float(k_mad) * mad), torch.zeros_like(p_norms_out, dtype=torch.bool))
+                attn_patch_raw = attn_row[:, :, patch_idx].mean(dim=1)
+                out_attn_mass = (attn_patch_raw * out_mask.float()).sum(dim=1)
+
+                out[l] = {
+                    "q_g": q_g_fixed.float().cpu(),
+                    "k_patch": k[:, :, patch_idx, :].half().cpu(),
+                    "q_patches": q_p_all[:, :, patch_idx, :].half().cpu(),
+                    "cls_attn_patch": p_attn.float().cpu(),
+                    "head_weights": w_h.float().cpu(),
+                    "patch_norms": p_norms_out.float().cpu(),
+                    "c_all": c_all.cpu(),
+                    "token_norms_all": token_norms_all.cpu(),
+                    "x_g_in_norm": x_g_in_norm.cpu(),
+                    "delta_g_norm": delta_g_norm.cpu(),
+                    "out_attn_mass": out_attn_mass.float().cpu(),
+                    "scale": scale,
+                    "grid": layout["grid"],
+                    "layout": layout,
+                }
+            z = z_out
+        return out
+
+    if adapter.family == "dinov3_hf":
+        import transformers.models.dinov3_vit.modeling_dinov3_vit as _dinov3_mod
+
+        layout = adapter.token_layout(model)
+        cls_idx = layout["cls_idx"]
+        patch_idx = layout["patch_idx"]
+        B = x.shape[0]
+        H_n = model.config.num_attention_heads
+
+        # Capture post-RoPE (q, k) and v across ALL requested layers in ONE forward pass!
+        orig_rope = _dinov3_mod.apply_rotary_pos_emb
+        call_n = {"n": 0}
+        qk_cap: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        v_cap: dict[int, torch.Tensor] = {}
+
+        def _wrap_rope(q, k, cos, sin, **kwargs):
+            q_o, k_o = orig_rope(q, k, cos, sin, **kwargs)
+            idx = call_n["n"]
+            if idx in layer_set:
+                qk_cap[idx] = (q_o.detach(), k_o.detach())
+            call_n["n"] += 1
+            return q_o, k_o
+
+        handles = []
+        for l in layers:
+            def _make_vhook(li: int):
+                return lambda _m, _i, o: v_cap.setdefault(li, o.detach())
+            handles.append(model.model.layer[l].attention.v_proj.register_forward_hook(_make_vhook(l)))
+
+        _dinov3_mod.apply_rotary_pos_emb = _wrap_rope
+        try:
+            hf_out = model(x, output_attentions=True, output_hidden_states=True)
+        finally:
+            _dinov3_mod.apply_rotary_pos_emb = orig_rope
+            for h in handles:
+                h.remove()
+
+        for l in layers:
+            layer_mod = model.model.layer[l]
+            q, k = qk_cap[l]
+            v_raw = v_cap[l]
+            T = v_raw.shape[1]
+            v = v_raw.reshape(B, T, H_n, -1).transpose(1, 2)
+            scale = float(layer_mod.attention.scaling)
+            attn_row = attn_probs(q[:, :, cls_idx : cls_idx + 1], k, scale).squeeze(2)
+            W_O, _, gamma = get_output_proj_and_layerscale(adapter, model, l)
+            w_h = compute_head_weights(attn_row, v, W_O, gamma=gamma)
+            p_attn = patch_attention(q[:, :, cls_idx, :], k[:, :, patch_idx, :], scale)
+
+            c_all = routing.token_contributions(attn_row, v, W_O, gamma=gamma, return_vectors=False).float()
+            z_in = hf_out.hidden_states[l]
+            z_out = hf_out.hidden_states[l + 1]
+            token_norms_all = z_out.float().norm(dim=-1)
+            x_g_in_norm = z_in[:, cls_idx, :].float().norm(dim=-1)
+            o = (attn_row.unsqueeze(2) @ v.float()).transpose(1, 2).reshape(B, 1, -1)
+            o = layer_mod.attention.o_proj(o.to(v.dtype))
+            delta_g = layer_mod.layer_scale1(o)[:, 0].float()
+            delta_g_norm = delta_g.norm(dim=-1)
+
+            p_norms_out = token_norms_all[:, patch_idx]
+            med = p_norms_out.median(dim=1, keepdim=True).values
+            mad = (p_norms_out - med).abs().median(dim=1, keepdim=True).values
+            out_mask = torch.where(mad > 0.0, p_norms_out > (med + float(k_mad) * mad), torch.zeros_like(p_norms_out, dtype=torch.bool))
+            attn_patch_raw = attn_row[:, :, patch_idx].mean(dim=1)
+            out_attn_mass = (attn_patch_raw * out_mask.float()).sum(dim=1)
+
+            out[l] = {
+                "q_g": q[:, :, cls_idx, :].float().cpu(),
+                "k_patch": k[:, :, patch_idx, :].half().cpu(),
+                "q_patches": q[:, :, patch_idx, :].half().cpu(),
+                "cls_attn_patch": p_attn.float().cpu(),
+                "head_weights": w_h.float().cpu(),
+                "patch_norms": p_norms_out.float().cpu(),
+                "c_all": c_all.cpu(),
+                "token_norms_all": token_norms_all.cpu(),
+                "x_g_in_norm": x_g_in_norm.cpu(),
+                "delta_g_norm": delta_g_norm.cpu(),
+                "out_attn_mass": out_attn_mass.float().cpu(),
+                "scale": scale,
+                "grid": layout["grid"],
+                "layout": layout,
+            }
         return out
 
     raise NotImplementedError(f"Unsupported adapter family: {adapter.family!r}")
@@ -586,9 +783,12 @@ def run_one_model_core(
                 "out_attn_mass_mean": round(om_m, 4),
                 "out_attn_mass_ci95": [round(om_lo, 4), round(om_hi, 4)],
             }
+            # For MAP-head fixed probes, S2/S4 cross-image query swaps are structurally N/A (fixed probe => 1.0 across images)
+            qii_s4_cal = 1.0 if (adapter.family == "map_head" and not np.isfinite(qii_s4_m)) else qii_s4_m
+            keep_low_cache = not (np.isfinite(qii_s4_cal) and qii_s4_cal >= R.FROZEN_TAU_Q)
             layer_stats_for_cal[l] = {
                 "kd": kd_m,
-                "qii_s4": qii_s4_m,
+                "qii_s4": qii_s4_cal,
                 "entropy": ent_m,
             }
             cached_for_ralr[l] = {
@@ -596,8 +796,8 @@ def run_one_model_core(
                 "head_weights": wh_t,
                 "patch_norms": pn_t,
                 "betas": betas_l,
-                "k_patch": kp_t if qii_s4_m < R.FROZEN_TAU_Q else None,
-                "c_patch": c_all_t[:, layouts[l]["patch_idx"]] if qii_s4_m < R.FROZEN_TAU_Q else None,
+                "k_patch": kp_t if keep_low_cache else None,
+                "c_patch": c_all_t[:, layouts[l]["patch_idx"]] if keep_low_cache else None,
                 "grid": grids[l],
             }
             del kp_t, qp_t, kp_np, qp_np, qg_t, qg_np, c_all_t, tn_all_t
