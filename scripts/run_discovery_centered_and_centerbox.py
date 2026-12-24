@@ -191,7 +191,7 @@ def main(argv=None):
             with Image.open(s.image_path) as im:
                 ow, oh = im.size
             image_paths.append(s.image_path)
-            gt_boxes_orig.append(s.boxes)
+            gt_boxes_orig.append(list(s.boxes_0based))
             orig_whs.append((ow, oh))
     elif args.dataset in ("voc07", "voc12"):
         year = "2007" if args.dataset == "voc07" else "2012"
