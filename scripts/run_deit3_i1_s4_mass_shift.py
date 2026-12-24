@@ -77,6 +77,35 @@ EXTENDED_A2_9_MODELS = (
     "dfn_clip_vitb16",
     "dino_vits16",
 )
+ZOO24_PLUS_DFN_MODELS = (
+    # 11 SSL (non-MAE)
+    "dino_vits16",
+    "dino_vitb16",
+    "ibot_vits16",
+    "mocov3_vits16",
+    "mocov3_vitb16",
+    "dinov2_vits14",
+    "dinov2_vits14_reg",
+    "dinov2_vitb14",
+    "dinov2_vitb14_reg",
+    "dinov2_vitl14",
+    "dinov2_vitl14_reg",
+    # 7 Label-Supervised
+    "deit3_small_patch16_224",
+    "deit3_base_patch16_224",
+    "deit3_small_patch16_224_in21k",
+    "deit3_base_patch16_224_in21k",
+    "augreg_vits16_in21k",
+    "augreg_vitb16_in21k",
+    "augreg_vitl16_in21k",
+    # 6 CLIP / Image-Text
+    "openai_clip_vitb16",
+    "openclip_vitb16",
+    "openclip_vitl14",
+    "metaclip_vitb16",
+    "metaclip_vitl14",
+    "dfn_clip_vitb16",
+)
 
 
 def analyze_attention_mass_shift(
@@ -425,6 +454,8 @@ def main(argv=None):
         model_ids = list(EXTENDED_A2_MODELS)
     elif args.models.strip().lower() == "extended_a2_9":
         model_ids = list(EXTENDED_A2_9_MODELS)
+    elif args.models.strip().lower() == "zoo24_plus_dfn":
+        model_ids = list(ZOO24_PLUS_DFN_MODELS)
     else:
         model_ids = [m.strip() for m in args.models.split(",") if m.strip()]
 
