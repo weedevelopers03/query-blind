@@ -145,10 +145,10 @@ def run_centered_discovery_one_model(
             k_ctr = k_raw - k_raw.mean(axis=0, keepdims=True)
             hw = (target_size, target_size)
 
-            b_lr = D.lost_box_from_keys(k_raw, grid, patch_size, hw)["box"]
-            b_lc = D.lost_box_from_keys(k_ctr, grid, patch_size, hw)["box"]
-            b_tr = D.tokencut_box_from_keys(k_raw, grid, patch_size, hw)["box"]
-            b_tc = D.tokencut_box_from_keys(k_ctr, grid, patch_size, hw)["box"]
+            b_lr = D.lost_box_from_keys(k_raw, grid, patch_size, hw)["box_xyxy"]
+            b_lc = D.lost_box_from_keys(k_ctr, grid, patch_size, hw)["box_xyxy"]
+            b_tr = D.tokencut_box_from_keys(k_raw, grid, patch_size, hw)["box_xyxy"]
+            b_tc = D.tokencut_box_from_keys(k_ctr, grid, patch_size, hw)["box_xyxy"]
 
             hits_lost_raw.append(1.0 if _box_iou_max(b_lr, gts) >= 0.5 else 0.0)
             hits_lost_ctr.append(1.0 if _box_iou_max(b_lc, gts) >= 0.5 else 0.0)
